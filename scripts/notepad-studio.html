@@ -2712,12 +2712,20 @@
       }
     } else {
       // G2-R01: case-insensitive literal matching runs the escaped needle as
-      // a JS /i regex directly against the ORIGINAL text (simple Unicode
-      // case folding). Lowercasing the document/query and reusing folded
-      // indexes is unsound wherever lowercasing changes UTF-16 length
-      // (e.g. U+0130 'İ' folds to two code units): every start/length below
-      // stays an original-text coordinate, so navigation, All Tabs, selected
-      // Replace and Replace All all consume the same correct ranges.
+      // a JS /i regex directly against the ORIGINAL text. Lowercasing the
+      // document/query and reusing folded indexes is unsound wherever
+      // lowercasing changes UTF-16 length (e.g. U+0130 'İ' folds to two code
+      // units): every start/length below stays an original-text coordinate,
+      // so navigation, All Tabs, selected Replace and Replace All all consume
+      // the same correct ranges.
+      //
+      // Case-equivalence contract (JS /i WITHOUT the 'u' flag): canonical
+      // case folding only — a non-ASCII character whose folded form is an
+      // ASCII letter is NOT equivalent to it. '/s/i' does not match U+017F
+      // 'ſ' and '/k/i' does not match U+212A 'K' (unlike the previous
+      // lowercasing comparison, which matched both). Do not add the 'u' flag
+      // silently: it switches to full Unicode case folding and would change
+      // these results (a regression control asserts the non-equivalence).
       const needle = String(query.needle);
       if (needle.length) {
         const re = new RegExp(escapeRegExp(needle), query.caseFold ? 'gi' : 'g');
@@ -2751,11 +2759,19 @@
     if (isRegex) {
       try {
         let pattern = text;
-        // G2-R03: boundaries must bound the WHOLE pattern as one expression.
-        // '\b' + 'a|b' + '\b' leaves each alternative unbounded on one side
-        // (embedded words match); a noncapturing group keeps user capture
-        // numbering intact.
-        if (isWord) pattern = '\\b(?:' + pattern + ')\\b';
+        if (isWord) {
+          // G2-R03: validate the ORIGINAL pattern with the intended flags
+          // BEFORE wrapping. A malformed pattern such as 'a)|(?:b' throws on
+          // its own but would compile after the wrapper ('\b(?:a)|(?:b)\b'),
+          // silently turning invalid input into a working search. The wrapper
+          // never invalidates a valid pattern, so this check is sufficient.
+          new RegExp(pattern, isCase ? 'g' : 'gi');
+          // G2-R03: boundaries must bound the WHOLE pattern as one expression.
+          // '\b' + 'a|b' + '\b' leaves each alternative unbounded on one side
+          // (embedded words match); a noncapturing group keeps user capture
+          // numbering intact.
+          pattern = '\\b(?:' + pattern + ')\\b';
+        }
         // P08 contract: g for all occurrences, i for case folding; no implicit
         // multiline flag — patterns can still express multiline matches via \n.
         return { type: 'regex', re: new RegExp(pattern, isCase ? 'g' : 'gi'), literalReplacement: false };
@@ -2847,42 +2863,60 @@
   //  - $0 and $00 are literal ($0 is not a capture reference in JS);
   //  - a two-digit token with no such group falls back to its first digit
   //    plus the remaining digit as literal text ($10 with one group -> $1+'0');
-  //  - $<name> is empty when the match HAS a groups object but no such name;
-  //    it stays literal only when the pattern has no named groups at all.
+  //  - $<name> with a closing '>': consumed as ONE token only when the match
+  //    HAS a groups object (absent name -> empty string); when the pattern
+  //    has no named captures the literal '$<' prefix is emitted and scanning
+  //    CONTINUES inside the span, so later tokens there still expand
+  //    ('$<x$1>' on '(a)' -> '$<xa>');
+  //  - '$<' with no closing '>' is always a literal '$<' prefix and scanning
+  //    continues (native behavior with and without named captures).
   function expandRegexReplacement(occ, src, replacement) {
-    return String(replacement).replace(/\$(\$|&|`|'|<[^>]*>|\d{1,2})/g, function(all, tok) {
-      if (tok === '$') return '$';
-      if (tok === '&') return occ.match[0];
-      if (tok === '`') return src.slice(0, occ.start);
-      if (tok === "'") return src.slice(occ.start + occ.length);
-      if (tok.charAt(0) === '<') {
-        if (occ.match.groups) {
-          const g = occ.match.groups[tok.slice(1, -1)];
-          return g === undefined ? '' : g;
-        }
-        return all; // pattern has no named groups: token stays literal
+    const rep = String(replacement);
+    const ngroups = occ.match.length - 1;
+    let out = '';
+    let i = 0;
+    while (i < rep.length) {
+      if (rep.charAt(i) !== '$' || i === rep.length - 1) {
+        out += rep.charAt(i); i++; continue;
       }
-      const ngroups = occ.match.length - 1;
-      if (tok.length === 2) {
-        const nn = parseInt(tok, 10); // 00..99 (greedy two-digit capture)
+      const tok = rep.charAt(i + 1);
+      if (tok === '$') { out += '$'; i += 2; }
+      else if (tok === '&') { out += occ.match[0]; i += 2; }
+      else if (tok === '`') { out += src.slice(0, occ.start); i += 2; }
+      else if (tok === "'") { out += src.slice(occ.start + occ.length); i += 2; }
+      else if (tok === '<') {
+        const gt = rep.indexOf('>', i + 2);
+        if (gt !== -1 && occ.match.groups) {
+          const g = occ.match.groups[rep.slice(i + 2, gt)];
+          out += g === undefined ? '' : g;
+          i = gt + 1;
+        } else {
+          out += '$<'; i += 2; // no named captures or no '>': literal prefix, keep scanning
+        }
+      }
+      else if (tok >= '0' && tok <= '9') {
+        const twoDigit = i + 2 < rep.length && rep.charAt(i + 2) >= '0' && rep.charAt(i + 2) <= '9';
+        const digits = twoDigit ? rep.substr(i + 1, 2) : tok;
+        const nn = parseInt(digits, 10);
         if (nn >= 1 && nn <= ngroups) {
           const g = occ.match[nn];
-          return g === undefined ? '' : g;
+          out += g === undefined ? '' : g;
+        } else if (twoDigit && digits.charAt(0) !== '0') {
+          const n1 = parseInt(digits.charAt(0), 10); // fallback: $n + literal digit
+          if (n1 >= 1 && n1 <= ngroups) {
+            const g = occ.match[n1];
+            out += (g === undefined ? '' : g) + digits.charAt(1);
+          } else {
+            out += '$' + digits; // e.g. $10 with no group 1: fully literal
+          }
+        } else {
+          out += '$' + digits; // $0, $00, or $n beyond the capture count: literal
         }
-        const n1 = parseInt(tok.charAt(0), 10); // fallback: $n + literal digit
-        if (n1 >= 1 && n1 <= ngroups) {
-          const g = occ.match[n1];
-          return (g === undefined ? '' : g) + tok.charAt(1);
-        }
-        return all; // e.g. $10 with no group 1, $00: fully literal
+        i += 1 + digits.length;
       }
-      const n = parseInt(tok, 10);
-      if (n >= 1 && n <= ngroups) {
-        const g = occ.match[n];
-        return g === undefined ? '' : g;
-      }
-      return all; // $0, or $n beyond the capture count: literal
-    });
+      else { out += '$'; i++; }
+    }
+    return out;
   }
 
   function buildLiteralReplacement(src, occurrences, replaceText) {

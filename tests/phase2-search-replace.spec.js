@@ -643,6 +643,18 @@ test('G2-R01: Unicode-expanding case folding never shifts literal offsets or mat
   await fillFind(page, 'A');
   await toggleFlag(page, 'case');
   expect(await matchCount(page)).toBe('No matches');
+
+  // /i canonicalization control (no 'u' flag): a non-ASCII character whose
+  // folded form is an ASCII letter is NOT equivalent to that letter. Adding
+  // the 'u' flag would switch to full Unicode case folding and flip both
+  // results — this control detects an accidental flag change (G2 re-audit).
+  await toggleFlag(page, 'case'); // back to case-insensitive
+  await setValue(page, '\u017F'); // 'ſ' LATIN SMALL LETTER LONG S
+  await fillFind(page, 's');
+  expect(await matchCount(page)).toBe('No matches');
+  await setValue(page, '\u212A'); // 'K' KELVIN SIGN
+  await fillFind(page, 'k');
+  expect(await matchCount(page)).toBe('No matches');
   expect(errors).toEqual([]);
 });
 
@@ -778,25 +790,196 @@ test('G2-R03: whole-word regex alternation excludes embedded words, keeps captur
 
 
 
-test('origin matrix: core search contract holds on file and HTTP origins', async ({ page, context }) => {
+// ---------------------------------------------------------------------------
+// G2-R02 (re-audit): token consumption inside a $<...> span must depend on
+// named-capture availability. With no named captures the literal '$<'
+// prefix is emitted and scanning CONTINUES, so tokens inside still expand;
+// with named captures the complete token is consumed (absent name -> empty).
+// ---------------------------------------------------------------------------
+
+test('G2-R02b: $< spans scan or consume exactly like native substitution', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', 'ab')]));
+  await openFind(page, true);
+  await toggleFlag(page, 'regex');
+
+  async function selectMatch(from = 0, to = 1) {
+    await page.evaluate(({ from, to }) => {
+      document.querySelectorAll('.CodeMirror')[0].CodeMirror.setSelection({ line: 0, ch: from }, { line: 0, ch: to });
+    }, { from, to });
+  }
+
+  // The three re-audit rows: no named captures -> '$<' literal + keep scanning
+  const rows = [
+    { find: 'a', replace: '$<$&>', expected: '$<a>b' },
+    { find: '(a)', replace: '$<x$1>', expected: '$<xa>b' },
+    { find: 'a', replace: '$<$$>', expected: '$<$>b' },
+  ];
+  for (const r of rows) {
+    await setValue(page, 'ab');
+    await fillFind(page, r.find);
+    await fillReplace(page, r.replace);
+    await selectMatch();
+    await page.locator('#frReplace').click();
+    expect(await getValue(page)).toBe(r.expected); // Single Replace = native
+
+    await setValue(page, 'ab');
+    await page.locator('#frReplaceAll').click();
+    expect(await getValue(page)).toBe(r.expected); // Replace All parity
+  }
+
+  // Named-capture control: with named captures present the span IS consumed
+  // as one token; the absent name '$&' substitutes empty
+  await setValue(page, 'ab');
+  await fillFind(page, '(?<left>a)');
+  await fillReplace(page, '$<$&>');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('b');
+
+  // Later selected match with lookaround + prefix/suffix context, compared to
+  // an independently computed native single substitution
+  await setValue(page, 'xax');
+  await fillFind(page, '(?<=x)a');
+  await fillReplace(page, "$<$`|$'>");
+  await selectMatch(1, 2);
+  await page.locator('#frReplace').click();
+  const native = await page.evaluate(() => 'xax'.replace(/(?<=x)a/, "$<$`|$'>"));
+  expect(await getValue(page)).toBe(native);
+  expect(native).toBe('x$<x|x>x');
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// G2-R03 (re-audit): whole-word wrapping must not make a malformed pattern
+// executable — validate the ORIGINAL pattern before wrapping.
+// ---------------------------------------------------------------------------
+
+test('G2-R03b: malformed pattern under whole-word stays invalid and edits nothing', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', 'aX Xb'), mkTab('b', 'b a')]));
+  await openFind(page, true);
+
+  // Start from actionable All Tabs results
+  await fillFind(page, 'b');
+  await page.locator('#frFindAllTabs').click();
+  expect((await drawerRows(page)).badge).toBe('2');
+
+  // 'a)|(?:b' cannot compile on its own; the wrapper must not rescue it
+  await fillFind(page, 'a)|(?:b');
+  await toggleFlag(page, 'word');
+  await toggleFlag(page, 'regex');
+  expect(await matchCount(page)).toBe('Invalid regex');
+  const drawer = await drawerRows(page); // stale rows cleared (B01)
+  expect(drawer.rowCount).toBe(0);
+  expect(drawer.badge).toBe('0');
+
+  // Replace All and Single Replace leave the document byte-for-byte unchanged
+  await fillReplace(page, 'W');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('aX Xb');
+  await page.evaluate(() => {
+    document.querySelectorAll('.CodeMirror')[0].CodeMirror.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 1 });
+  });
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('aX Xb');
+
+  // Valid alternation under whole word still behaves exactly (embedded words
+  // excluded) and numbered captures stay usable with word mode enabled
+  await fillFind(page, 'a|b');
+  expect(await matchCount(page)).toBe('No matches');
+  await setValue(page, 'ax cz');
+  await fillFind(page, '(a)x|(c)');
+  expect(await matchCount(page)).toBe('1 match');
+  expect(errors).toEqual([]);
+});
+
+test('origin matrix: labeled handoff behaviors hold on file and HTTP origins', async ({ page, context }) => {
+  const docA = '\u0130a & <b> line\nsecond ALPHA';
   const results = {};
   for (const [label, url] of [['file', APP_URL], ['http', await startHttpApp()]]) {
-    await openApp(page, context, mkState([mkTab('a', 'needle needle needle')], undefined), null, url);
+    const r = {};
+    const errors = await openApp(page, context, mkState([
+      mkTab('a', docA),
+      mkTab('b', 'ALPHA here')
+    ]), null, url);
     await openFind(page, true);
-    await fillFind(page, 'needle');
-    const literalCount = await matchCount(page);
 
-    await fillFind(page, '(?=n)');
-    await toggleFlag(page, 'regex');
-    const zeroWidthCount = await matchCount(page);
-
+    // (1) actual snippet rendering: raw source text with a source-range
+    // highlight, no entity corruption (P07)
     await fillFind(page, '&');
-    await toggleFlag(page, 'regex');
     await page.locator('#frFindAllTabs').click();
-    const drawer = await drawerRows(page);
-    const safeSnippet = drawer.rowCount === 0; // no & in this doc: honest zero
-    results[label] = { literalCount, zeroWidthCount, safeSnippet };
+    const row = page.locator('#searchResultsList .search-result-row').first();
+    r.rowText = (await row.evaluate((el) => el.textContent)).replace('Line 1: ', '');
+    r.rowHit = await row.locator('.search-result-hit').textContent();
+    r.fakeBoldTags = await row.locator('b').count();
+
+    // (2) Unicode case-folding coordinates in All Tabs navigation (G2-R01):
+    // folded 'a' occurrences at original offsets line0/ch1 and line1/ch7
+    await fillFind(page, 'a');
+    await page.locator('#frFindAllTabs').click();
+    r.unicodeBadge = (await drawerRows(page)).badge; // 'İa', 'ALPHA', 'ALPHA here'
+    await page.locator('#searchResultsList .search-result-row').first().click();
+    r.unicodeSel = await selection(page);
+
+    // (3) freshness: an edit invalidates the committed rows (B01)
+    await setValue(page, 'no hits left');
+    r.freshBadge = (await drawerRows(page)).badge;
+
+    // (4) exact literal and regex replacement output
+    await setValue(page, docA);
+    await fillFind(page, 'ALPHA');
+    await fillReplace(page, 'OMEGA');
+    await page.locator('#frReplaceAll').click();
+    r.literalReplace = await getValue(page);
+    await fillFind(page, '(OMEGA)');
+    await fillReplace(page, '[$1]');
+    await toggleFlag(page, 'regex');
+    await page.locator('#frReplaceAll').click();
+    r.regexReplace = await getValue(page);
+    await toggleFlag(page, 'regex'); // back to literal for the Unicode check
+    await setValue(page, '\u0130a');
+    await fillFind(page, 'a');
+    await fillReplace(page, 'X');
+    await page.locator('#frReplaceAll').click();
+    r.unicodeReplace = await getValue(page);
+
+    // (5) zero-width + whole-word alternation contract
+    await setValue(page, '\u0130a');
+    await fillFind(page, '(?=a)');
+    await toggleFlag(page, 'regex');
+    r.zeroWidthCount = await matchCount(page); // 'İX' -> one a at ch1
+    await setValue(page, 'aX Xb');
+    await fillFind(page, 'a|b');
+    await toggleFlag(page, 'word');
+    r.wordAlternation = await matchCount(page);
+
+    // (6) malformed input stays invalid and edits nothing (G2-R03)
+    await fillFind(page, 'a)|(?:b');
+    r.invalidState = await matchCount(page);
+    r.invalidRows = (await drawerRows(page)).rowCount;
+    await fillReplace(page, 'W');
+    await page.locator('#frReplaceAll').click();
+    r.afterInvalidReplaceAll = await getValue(page);
+
+    r.pageErrors = errors;
+    results[label] = r;
   }
-  expect(results.file).toEqual({ literalCount: '3 matches', zeroWidthCount: '3 matches', safeSnippet: true });
+  const expected = {
+    rowText: '\u0130a & <b> line',
+    rowHit: '&',
+    fakeBoldTags: 0,
+    unicodeBadge: '5', // İa(ch1), ALPHA(A×2), tab b ALPHA here(A×2)
+    unicodeSel: { from: { line: 0, ch: 1 }, to: { line: 0, ch: 2 }, sel: 'a' },
+    freshBadge: '0',
+    literalReplace: '\u0130a & <b> line\nsecond OMEGA',
+    regexReplace: '\u0130a & <b> line\nsecond [OMEGA]',
+    unicodeReplace: '\u0130X',
+    zeroWidthCount: '1 match', // (?=a)/i on 'İa': one zero-width position at ch1
+    wordAlternation: 'No matches',
+    invalidState: 'Invalid regex',
+    invalidRows: 0,
+    afterInvalidReplaceAll: 'aX Xb',
+    pageErrors: []
+  };
+  expect(results.file).toEqual(expected);
   expect(results.http).toEqual(results.file);
 });

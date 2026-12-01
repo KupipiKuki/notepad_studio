@@ -12,6 +12,20 @@ const { pathToFileURL } = require('url');
 const APP_FILE = path.resolve(__dirname, '..', 'scripts', 'notepad-studio.html');
 const APP_URL = pathToFileURL(APP_FILE).href;
 
+let httpBaseUrl = null;
+async function startHttpApp() {
+  if (httpBaseUrl) return httpBaseUrl;
+  const http = require('http');
+  const html = fs.readFileSync(APP_FILE);
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  httpBaseUrl = 'http://127.0.0.1:' + server.address().port;
+  return httpBaseUrl;
+}
+
 function mkTab(id, content, name = id + '.txt') {
   return {
     id, name, content, savedContent: content, mode: 'text',
@@ -368,6 +382,72 @@ test('P2-21e: replaying mid-recording restores the recording state and keeps rec
   expect(errors).toEqual([]);
 });
 
+// ---------------------------------------------------------------------------
+// P2-21f: a synthetic unexpected exception mid-replay DURING recording — the
+// partial replay stays recoverable, the exception is logged, the prior
+// recording state survives and recording continues (G2 re-audit §evidence)
+// ---------------------------------------------------------------------------
+
+test('P2-21f: deterministic macro exception during recording is recoverable on file and HTTP origins', async ({ page, context }) => {
+  for (const [origin, url] of [['file', APP_URL], ['http', await startHttpApp()]]) {
+    const errors = await openApp(page, context, mkState([mkTab('a', 'b\na \n')]), null, url);
+
+    // Record four productive actions; each mutates the document while recording
+    await page.locator('#btnMacroRecord').click();
+    await runTextFx(page, 'to-upper');        // B\nA \n
+    await runTextFx(page, 'sort-asc');        // \nA \nB
+    await runTextFx(page, 'trim-whitespace'); // \nA\nB
+    await runTextFx(page, 'to-lower');        // \na\nb
+    await setValue(page, 'b\na \n');          // replay input, recording still ON
+
+    // Arm a deterministic exception inside trim-whitespace (step 3) for the
+    // replay only; the recorded run already completed unpatched
+    await page.evaluate(() => {
+      const originalTrim = String.prototype.trim;
+      String.prototype.trim = function (...args) {
+        if (this.valueOf() === 'A ') throw new Error('synthetic trim failure');
+        return originalTrim.apply(this, args);
+      };
+    });
+
+    await page.locator('#btnMacroPlay').click();
+    // Steps 1-2 applied, step 3 threw, step 4 never ran
+    expect(await getValue(page)).toBe('\nA \nB');
+    const t = await toast(page);
+    expect(t).toContain('Macro stopped at step 3 of 4 (trim-whitespace)');
+    expect(t).toContain('one Undo');
+    await expect(page.locator('#statusErrorText')).not.toHaveText('0 Errors');
+    const logText = await page.evaluate(() => {
+      document.getElementById('statusErrorIndicator').click();
+      return [...document.querySelectorAll('#errorLogList .error-log-msg span')].map((s) => s.textContent).join(' | ');
+    });
+    expect(logText).toContain('Macro replay failed at step 3 of 4');
+    expect(logText).toContain('synthetic trim failure'); // exception cause carried into the log
+
+    // One undo restores the pre-replay document
+    await page.locator('#btnUndo').click();
+    expect(await getValue(page)).toBe('b\na \n');
+
+    // The prior recording state was restored (try/finally): still recording
+    const rec = await page.evaluate(() => ({
+      recording: document.getElementById('btnMacroRecord').classList.contains('recording'),
+      label: document.getElementById('btnMacroRecord').textContent
+    }));
+    expect(rec.recording).toBe(true);
+    expect(rec.label).toContain('Stop Macro');
+
+    // One more action records normally; Stop Macro saves exactly five actions
+    await runTextFx(page, 'to-upper');
+    await page.locator('#btnMacroRecord').click();
+    expect(await toast(page)).toBe('Macro saved (5 steps)');
+    await page.waitForTimeout(1100); // autosave
+    const state = await stored(page);
+    expect(state.macroActions).toEqual(['to-upper', 'sort-asc', 'trim-whitespace', 'to-lower', 'to-upper']);
+    // only the intended, app-handled synthetic exception reached the page
+    expect(errors.filter((e) => !e.includes('synthetic trim failure'))).toEqual([]);
+  }
+});
+
 test('P2-21b: invalid Base64/URI steps stop the macro without mutation from the failed step', async ({ page, context }) => {
   const errors = await openApp(page, context, mkState([mkTab('a', 'ok\n###')]));
 
@@ -504,4 +584,80 @@ test('P2-22: error Copy/Dismiss preserves exact messages and handles rejection',
   });
   await page.locator('.error-log-row').first().locator('.error-log-copy-btn').click();
   expect(await toast(page)).toContain('Clipboard unavailable');
+});
+
+// ---------------------------------------------------------------------------
+// Origin matrix: TextFX/history, bookmark marking and error Copy/Dismiss
+// behaviors hold identically on the file:// and loopback HTTP origins
+// (labeled per-origin results, G2 re-audit evidence requirement)
+// ---------------------------------------------------------------------------
+
+test('origin matrix: TextFX history, bookmarks and error actions on file and HTTP origins', async ({ page, context }) => {
+  const results = {};
+  for (const [label, url] of [['file', APP_URL], ['http', await startHttpApp()]]) {
+    const r = {};
+    const errors = await openApp(page, context, mkState([mkTab('a', 'mark1\n\nother\nmark3')]), null, url);
+
+    // Bookmarks via search marking, persisted in the workspace model
+    await page.locator('.CodeMirror').first().click();
+    await page.keyboard.press('Control+h');
+    await page.waitForFunction(() => document.getElementById('findReplacePanel').classList.contains('show'));
+    await page.locator('#frFindInput').fill('mark');
+    await page.locator('#frBookmarkMatches').click();
+    await page.waitForTimeout(1100); // autosave
+    r.bookmarks = (await stored(page)).tabs.find((t) => t.id === 'a').bookmarks;
+
+    // TextFX shifts the bookmark model and is one logical undo/redo operation
+    await runTextFx(page, 'remove-blank-lines');
+    r.afterRemove = await getValue(page);
+    await page.waitForTimeout(1100); // autosave
+    r.bookmarksAfterRemove = (await stored(page)).tabs.find((t) => t.id === 'a').bookmarks;
+    await page.locator('#btnUndo').click();
+    r.afterUndo = await getValue(page);
+    await page.locator('#btnRedo').click();
+    r.afterRedo = await getValue(page);
+
+    // Listener-driven error row appears with the exact message; Copy emits the
+    // identical bytes; Dismiss removes only its own entry
+    await page.evaluate(() => { setTimeout(() => { throw new Error('controlled-om-error'); }, 0); });
+    await page.waitForTimeout(300);
+    await page.locator('#statusErrorIndicator').click();
+    await page.waitForFunction(() => [...document.querySelectorAll('.error-log-row .error-log-msg span')]
+      .some((s) => s.textContent.includes('controlled-om-error')));
+    r.errorMessage = await page.locator('.error-log-row .error-log-msg span').first().textContent();
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve('ok'); } }
+      });
+    });
+    await page.evaluate(() => { window.__copied = []; });
+    await page.locator('.error-log-row').first().locator('.error-log-copy-btn').click();
+    r.copied = await page.evaluate(() => window.__copied);
+    r.errorRowsBefore = await page.locator('.error-log-row').count();
+    await page.locator('.error-log-row').first().locator('.error-log-dismiss-btn').click();
+    r.errorRowsAfter = await page.locator('.error-log-row').count();
+    r.pageErrors = errors.filter((e) => !e.includes('controlled-om-error'));
+    results[label] = r;
+  }
+  // The Copy button emits exactly the stored row text (the 'Uncaught Error: '
+  // prefix is Chromium's window.onerror label; Firefox labels it 'Error:'),
+  // so fidelity is asserted against the row's own message.
+  const { copied, errorMessage, ...common } = results.file;
+  expect(copied).toEqual([errorMessage]);
+  expect(errorMessage).toContain('controlled-om-error');
+  expect(common).toEqual({
+    bookmarks: [0, 3],
+    afterRemove: 'mark1\nother\nmark3',
+    bookmarksAfterRemove: [0, 2],
+    afterUndo: 'mark1\n\nother\nmark3',
+    afterRedo: 'mark1\nother\nmark3',
+    errorRowsBefore: 1,
+    errorRowsAfter: 0,
+    pageErrors: []
+  });
+  const { copied: copiedHttp, errorMessage: errorMessageHttp, ...commonHttp } = results.http;
+  expect(commonHttp).toEqual(common);
+  expect(copiedHttp).toEqual([errorMessageHttp]);
+  expect(errorMessageHttp).toBe(errorMessage);
 });
