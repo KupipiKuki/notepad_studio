@@ -603,8 +603,180 @@ test('P2-23: invalid regex feedback is honest and keeps nothing actionable', asy
 });
 
 // ---------------------------------------------------------------------------
-// Origin matrix: the same contract holds on file:// and the loopback HTTP origin
+// G2-R01 regression: case-insensitive literal matching keeps ORIGINAL-text
+// offsets even when Unicode lowercasing changes UTF-16 length (U+0130 'İ'
+// folds to two code units). Coordinates, navigation, Replace and Replace All
+// must all use original ranges; the unaffected prefix/suffix is preserved.
 // ---------------------------------------------------------------------------
+
+test('G2-R01: Unicode-expanding case folding never shifts literal offsets or match lengths', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', '\u0130a\nza')]));
+  await openFind(page, true);
+  await fillFind(page, 'a'); // ASCII query, expanding character earlier in the document
+  expect(await matchCount(page)).toBe('2 matches'); // original offsets 1 and 4
+
+  await findNext(page);
+  const sel = await selection(page);
+  expect(sel.from).toEqual({ line: 0, ch: 1 }); // NOT the folded offset 2
+  expect(sel.to).toEqual({ line: 0, ch: 2 });
+  expect(sel.sel).toBe('a');
+
+  // Selected Replace on the hit after the expanding character: prefix untouched
+  await fillReplace(page, 'X');
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('\u0130X\nza'); // 'İX' — no 'İaX' corruption
+
+  // Replace All replaces exactly the two real occurrences
+  await setValue(page, '\u0130a\nza');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('\u0130X\nzX');
+
+  // Same-query needle whose lowercased form is LONGER than the original match
+  await setValue(page, '\u0130a');
+  await fillFind(page, '\u0130');
+  expect(await matchCount(page)).toBe('1 match');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('Xa'); // unrelated 'a' must survive
+
+  // Case-sensitive control on the same document
+  await setValue(page, '\u0130a\nza');
+  await fillFind(page, 'A');
+  await toggleFlag(page, 'case');
+  expect(await matchCount(page)).toBe('No matches');
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// G2-R02 regression: Single Replace follows the native JavaScript
+// replacement-token contract, agreeing with Replace All for missing groups,
+// $0/$00, two-digit fallback and missing named groups.
+// ---------------------------------------------------------------------------
+
+test('G2-R02: Single Replace token semantics agree with native Replace All', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', 'ab')]));
+  await openFind(page, true);
+  await toggleFlag(page, 'regex');
+
+  async function selectMatch(from = 0, to = 1) {
+    await page.evaluate(({ from, to }) => {
+      document.querySelectorAll('.CodeMirror')[0].CodeMirror.setSelection({ line: 0, ch: from }, { line: 0, ch: to });
+    }, { from, to });
+  }
+
+  // $2 with no group 2 stays literal (native agreement)
+  await setValue(page, 'ab');
+  await fillFind(page, '(a)');
+  await fillReplace(page, '$2');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('$2b');
+
+  // $0 is not a capture reference: literal
+  await setValue(page, 'ab');
+  await fillReplace(page, '$0');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('$0b');
+
+  // $10 with no group 10: literal (group 1 + '0' would be 'a0', native is $10)
+  await setValue(page, 'ab');
+  await fillFind(page, 'a');
+  await fillReplace(page, '$10');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('$10b');
+
+  // Missing named group with a groups object: substitutes empty (native)
+  await setValue(page, 'ab');
+  await fillFind(page, '(?<left>a)');
+  await fillReplace(page, '$<missing>');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('b');
+
+  // Missing named group WITHOUT any named groups in the pattern: literal
+  await setValue(page, 'ab');
+  await fillFind(page, '(a)');
+  await fillReplace(page, '$<missing>');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('$<missing>b');
+
+  // Existing-but-unmatched group substitutes empty in Single Replace
+  await setValue(page, 'ax');
+  await fillFind(page, '(a)|(b)');
+  await fillReplace(page, '[$1|$2]');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('[a|]x');
+
+  // Replace All keeps the same semantics for these tokens (native engine)
+  await setValue(page, 'ab');
+  await fillFind(page, '(a)');
+  await fillReplace(page, '$2');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('$2b');
+
+  // Control: valid capture still works in both paths
+  await setValue(page, 'ab');
+  await fillFind(page, '(a)');
+  await fillReplace(page, '$1');
+  await selectMatch();
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('ab');
+  await setValue(page, 'ab');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('ab');
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// G2-R03 regression: whole-word boundaries bound the FULL regex pattern as
+// one expression — alternation alternatives are bounded on both sides via a
+// noncapturing group (user capture numbering unshifted).
+// ---------------------------------------------------------------------------
+
+test('G2-R03: whole-word regex alternation excludes embedded words, keeps captures', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', 'aX Xb')]));
+  await openFind(page, true);
+  await fillFind(page, 'a|b');
+  await toggleFlag(page, 'word');
+  await toggleFlag(page, 'regex');
+  expect(await matchCount(page)).toBe('No matches'); // both embedded, both unbounded sides
+
+  // Valid separate words still match and navigate on true coordinates
+  await setValue(page, 'x a y b z');
+  expect(await matchCount(page)).toBe('2 matches');
+  await findNext(page);
+  expect((await selection(page)).from).toEqual({ line: 0, ch: 2 });
+  await findNext(page);
+  expect((await selection(page)).from).toEqual({ line: 0, ch: 6 });
+
+  // Selected and All replacement output is exact
+  await fillReplace(page, 'W');
+  await page.evaluate(() => {
+    document.querySelectorAll('.CodeMirror')[0].CodeMirror.setSelection({ line: 0, ch: 2 }, { line: 0, ch: 3 });
+  });
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('x W y b z');
+
+  await setValue(page, 'x a y b z');
+  await page.locator('#frReplaceAll').click();
+  expect(await getValue(page)).toBe('x W y W z');
+
+  // User capture numbering is unshifted by the internal (?:...) grouping
+  await setValue(page, 'ax cz');
+  await fillFind(page, '(a)x|(c)');
+  await fillReplace(page, '<$1$2>');
+  await page.evaluate(() => {
+    document.querySelectorAll('.CodeMirror')[0].CodeMirror.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 2 });
+  });
+  await page.locator('#frReplace').click();
+  expect(await getValue(page)).toBe('<a> cz');
+  expect(errors).toEqual([]);
+});
+
+
 
 test('origin matrix: core search contract holds on file and HTTP origins', async ({ page, context }) => {
   const results = {};

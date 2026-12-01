@@ -195,10 +195,15 @@ test('P2-18: undo semantics are per-operation and per-tab', async ({ page, conte
   await page.locator('#btnRedo').click();
   expect(await getValue(page)).toBe('delta');
 
-  // TextFX on tab a is also one logical undo
+  // TextFX on tab a is also one logical undo — over a transform that actually
+  // changes the document (G2 audit §4: a no-op sort proves nothing)
+  await setValue(page, 'b\na');
   await runTextFx(page, 'sort-asc');
+  expect(await getValue(page)).toBe('a\nb');
   await page.locator('#btnUndo').click();
-  expect(await getValue(page)).toBe('delta');
+  expect(await getValue(page)).toBe('b\na'); // one undo restores the pre-TextFX text
+  await page.locator('#btnRedo').click();
+  expect(await getValue(page)).toBe('a\nb');
 
   // Tab b's history is independent
   await page.locator('.tab-item').filter({ hasText: 'b.txt' }).click();
@@ -210,7 +215,7 @@ test('P2-18: undo semantics are per-operation and per-tab', async ({ page, conte
   await page.locator('.tab-item').filter({ hasText: 'a.txt' }).click();
   await page.locator('#btnToggleSplit').click();
   await page.locator('#splitTabSelect').selectOption('a');
-  await page.locator('#frReplaceAll').click(); // delta -> delta (query still alpha)
+  await page.locator('#frReplaceAll').click(); // query 'alpha' no longer matches — no mutation
   await setValue(page, 'gamma', 0);
   expect(await getValue(page, 1)).toBe('gamma'); // secondary synced
   expect(errors).toEqual([]);
@@ -334,6 +339,32 @@ test('P2-21a: replaying never appends replayed actions to the recorded list', as
     recording: document.getElementById('btnMacroRecord').classList.contains('recording')
   }));
   expect(recBtn.recording).toBe(false); // replay leaves the recorder idle
+  expect(errors).toEqual([]);
+});
+
+// Replay while the recorder is ON: the replay never records itself and the
+// prior recording state is restored (try/finally), so recording continues
+test('P2-21e: replaying mid-recording restores the recording state and keeps recording', async ({ page, context }) => {
+  const errors = await openApp(page, context, mkState([mkTab('a', 'ab')]));
+
+  await page.locator('#btnMacroRecord').click(); // recording is now ON, list reset
+  await runTextFx(page, 'to-upper'); // step recorded into the open list
+  await page.locator('#btnMacroPlay').click(); // replay DURING recording
+  expect(await getValue(page)).toBe('AB');
+  expect(await toast(page)).toContain('Played macro (1 steps)'); // replayed the one recorded step
+
+  const rec = await page.evaluate(() => ({
+    recording: document.getElementById('btnMacroRecord').classList.contains('recording'),
+    label: document.getElementById('btnMacroRecord').textContent
+  }));
+  expect(rec.recording).toBe(true); // prior recording state restored, not stopped
+  expect(rec.label).toContain('Stop Macro');
+
+  // Recording continues after the mid-recording replay, still without
+  // appending the replayed action
+  await runTextFx(page, 'remove-blank-lines');
+  await page.locator('#btnMacroRecord').click(); // stop recording
+  expect(await toast(page)).toBe('Macro saved (2 steps)'); // to-upper + remove-blank-lines only
   expect(errors).toEqual([]);
 });
 

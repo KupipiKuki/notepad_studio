@@ -2711,20 +2711,24 @@
         });
       }
     } else {
+      // G2-R01: case-insensitive literal matching runs the escaped needle as
+      // a JS /i regex directly against the ORIGINAL text (simple Unicode
+      // case folding). Lowercasing the document/query and reusing folded
+      // indexes is unsound wherever lowercasing changes UTF-16 length
+      // (e.g. U+0130 'İ' folds to two code units): every start/length below
+      // stays an original-text coordinate, so navigation, All Tabs, selected
+      // Replace and Replace All all consume the same correct ranges.
       const needle = String(query.needle);
-      const hay = query.caseFold ? src.toLowerCase() : src;
-      const target = query.caseFold ? needle.toLowerCase() : needle;
-      if (target.length) {
-        let idx = hay.indexOf(target);
-        while (idx !== -1) {
-          const from = toPos(idx);
-          const to = toPos(idx + target.length);
+      if (needle.length) {
+        const re = new RegExp(escapeRegExp(needle), query.caseFold ? 'gi' : 'g');
+        for (const m of src.matchAll(re)) {
+          const from = toPos(m.index);
+          const to = toPos(m.index + m[0].length);
           occurrences.push({
-            start: idx, length: target.length, match: null,
+            start: m.index, length: m[0].length, match: null,
             line: from.line, ch: from.ch, endLine: to.line, endCh: to.ch,
             text: lines[from.line] || ''
           });
-          idx = hay.indexOf(target, idx + target.length);
         }
       }
     }
@@ -2747,7 +2751,11 @@
     if (isRegex) {
       try {
         let pattern = text;
-        if (isWord) pattern = '\\b' + pattern + '\\b';
+        // G2-R03: boundaries must bound the WHOLE pattern as one expression.
+        // '\b' + 'a|b' + '\b' leaves each alternative unbounded on one side
+        // (embedded words match); a noncapturing group keeps user capture
+        // numbering intact.
+        if (isWord) pattern = '\\b(?:' + pattern + ')\\b';
         // P08 contract: g for all occurrences, i for case folding; no implicit
         // multiline flag — patterns can still express multiline matches via \n.
         return { type: 'regex', re: new RegExp(pattern, isCase ? 'g' : 'gi'), literalReplacement: false };
@@ -2830,7 +2838,17 @@
   }
 
   // Exact JavaScript String.replace substitution-token semantics for one
-  // known match: $$, $&, $`, $', $1..$99, $<name>.
+  // known match: $$, $&, $`, $', $1..$99, $<name> (G2-R02: Single Replace
+  // must agree with Replace All, which delegates to the engine itself).
+  // GetSubstitution rules implemented below:
+  //  - capture existence is decided by the capture COUNT (occ.match.length-1),
+  //    not by the captured value: an existing-but-unmatched group ($2 in
+  //    '(a)|(b)' on 'a') substitutes the empty string;
+  //  - $0 and $00 are literal ($0 is not a capture reference in JS);
+  //  - a two-digit token with no such group falls back to its first digit
+  //    plus the remaining digit as literal text ($10 with one group -> $1+'0');
+  //  - $<name> is empty when the match HAS a groups object but no such name;
+  //    it stays literal only when the pattern has no named groups at all.
   function expandRegexReplacement(occ, src, replacement) {
     return String(replacement).replace(/\$(\$|&|`|'|<[^>]*>|\d{1,2})/g, function(all, tok) {
       if (tok === '$') return '$';
@@ -2838,20 +2856,32 @@
       if (tok === '`') return src.slice(0, occ.start);
       if (tok === "'") return src.slice(occ.start + occ.length);
       if (tok.charAt(0) === '<') {
-        const name = tok.slice(1, -1);
-        if (occ.match.groups && Object.prototype.hasOwnProperty.call(occ.match.groups, name)) {
-          const g = occ.match.groups[name];
+        if (occ.match.groups) {
+          const g = occ.match.groups[tok.slice(1, -1)];
           return g === undefined ? '' : g;
         }
-        return all; // no such named group: kept literal, per JS semantics
+        return all; // pattern has no named groups: token stays literal
       }
-      if (tok.length === 2 && occ.match[parseInt(tok, 10)] === undefined) {
-        // $10 with no group 10: JS falls back to group 1 plus a literal '0'
-        const g1 = occ.match[parseInt(tok.charAt(0), 10)];
-        return (g1 === undefined ? '' : g1) + tok.charAt(1);
+      const ngroups = occ.match.length - 1;
+      if (tok.length === 2) {
+        const nn = parseInt(tok, 10); // 00..99 (greedy two-digit capture)
+        if (nn >= 1 && nn <= ngroups) {
+          const g = occ.match[nn];
+          return g === undefined ? '' : g;
+        }
+        const n1 = parseInt(tok.charAt(0), 10); // fallback: $n + literal digit
+        if (n1 >= 1 && n1 <= ngroups) {
+          const g = occ.match[n1];
+          return (g === undefined ? '' : g) + tok.charAt(1);
+        }
+        return all; // e.g. $10 with no group 1, $00: fully literal
       }
-      const g = occ.match[parseInt(tok, 10)];
-      return g === undefined ? '' : g;
+      const n = parseInt(tok, 10);
+      if (n >= 1 && n <= ngroups) {
+        const g = occ.match[n];
+        return g === undefined ? '' : g;
+      }
+      return all; // $0, or $n beyond the capture count: literal
     });
   }
 
