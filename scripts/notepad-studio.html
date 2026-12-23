@@ -1591,6 +1591,8 @@
   let isSyncingSplitScroll = false;
   let diffUpdateTimer = null;
   let searchResults = [];
+  // Phase 2 / P13: line-count tracker for cheap bookmark-model refreshes
+  let lastEditorLineCount = 1;
 
   // Mode Map based on file extension
   const EXT_MAP = {
@@ -1708,11 +1710,18 @@
     renderErrorLogUI();
   };
 
+  // Phase 2 / P15: exact original-message copy with handled clipboard
+  // failures — no false "Copied" success, no unhandled rejections.
   window.copyErrorText = function(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function() {
+      navigator.clipboard.writeText(String(text)).then(function() {
         showToast('Error details copied to clipboard');
+      }).catch(function(err) {
+        logError('Clipboard', 'Error copy failed: ' + ((err && err.message) || err), '');
+        showToast('Copy failed: clipboard rejected the request');
       });
+    } else {
+      showToast('Clipboard unavailable');
     }
   };
 
@@ -1765,22 +1774,69 @@
         listEl.innerHTML = '';
       } else {
         emptyEl.style.display = 'none';
-        listEl.innerHTML = errorLogs.map(function(item) {
+        // Phase 2 / P15: rows are built with element APIs and addEventListener
+        // closures — no inline onclick strings, so exact messages (including
+        // newlines, quotes, backslashes, ampersands and Unicode) survive and
+        // Dismiss removes only its own entry across rerenders.
+        listEl.innerHTML = '';
+        errorLogs.forEach(function(item) {
           const sourceClass = (item.source || '').toLowerCase();
-          const countPill = item.count > 1 ? '<span style="background:var(--bg-panel); border:1px solid var(--border); border-radius:999px; padding:0 5px; font-size:10px; font-weight:700; margin-left:4px;">×' + item.count + '</span>' : '';
-          const escapedSnippet = item.snippet ? escapeHtml(item.snippet.slice(0, 100)) + (item.snippet.length > 100 ? '...' : '') : '';
-          const copyMsg = item.message.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-          return '<div class="error-log-row">' +
-            '<span class="error-log-time">' + escapeHtml(item.time) + '</span>' +
-            '<span class="error-log-tag ' + escapeHtml(sourceClass) + '">' + escapeHtml(item.source) + '</span>' +
-            '<div class="error-log-msg">' +
-              '<span>' + escapeHtml(item.message) + '</span>' + countPill +
-              (escapedSnippet ? '<div style="opacity:0.75; font-size:10.5px; margin-top:2px;">' + escapedSnippet + '</div>' : '') +
-            '</div>' +
-            '<button class="error-log-copy-btn" onclick="copyErrorText(\'' + copyMsg + '\')" title="Copy Error Message">📋</button>' +
-            '<button class="error-log-dismiss-btn" onclick="dismissError(\'' + item.id + '\')" title="Dismiss">✕</button>' +
-          '</div>';
-        }).join('');
+          const row = document.createElement('div');
+          row.className = 'error-log-row';
+
+          const timeEl = document.createElement('span');
+          timeEl.className = 'error-log-time';
+          timeEl.textContent = item.time;
+          row.appendChild(timeEl);
+
+          const tagEl = document.createElement('span');
+          tagEl.className = 'error-log-tag ' + sourceClass;
+          tagEl.textContent = item.source;
+          row.appendChild(tagEl);
+
+          const msgWrap = document.createElement('div');
+          msgWrap.className = 'error-log-msg';
+          const msgEl = document.createElement('span');
+          msgEl.textContent = item.message; // exact original message
+          msgWrap.appendChild(msgEl);
+          if (item.count > 1) {
+            const pill = document.createElement('span');
+            pill.style.background = 'var(--bg-panel)';
+            pill.style.border = '1px solid var(--border)';
+            pill.style.borderRadius = '999px';
+            pill.style.padding = '0 5px';
+            pill.style.fontSize = '10px';
+            pill.style.fontWeight = '700';
+            pill.style.marginLeft = '4px';
+            pill.textContent = '×' + item.count;
+            msgWrap.appendChild(pill);
+          }
+          if (item.snippet) {
+            const snippetEl = document.createElement('div');
+            snippetEl.style.opacity = '0.75';
+            snippetEl.style.fontSize = '10.5px';
+            snippetEl.style.marginTop = '2px';
+            snippetEl.textContent = item.snippet.slice(0, 100) + (item.snippet.length > 100 ? '...' : '');
+            msgWrap.appendChild(snippetEl);
+          }
+          row.appendChild(msgWrap);
+
+          const copyBtn = document.createElement('button');
+          copyBtn.className = 'error-log-copy-btn';
+          copyBtn.title = 'Copy Error Message';
+          copyBtn.textContent = '📋';
+          copyBtn.addEventListener('click', function() { window.copyErrorText(item.message); });
+          row.appendChild(copyBtn);
+
+          const dismissBtn = document.createElement('button');
+          dismissBtn.className = 'error-log-dismiss-btn';
+          dismissBtn.title = 'Dismiss';
+          dismissBtn.textContent = '✕';
+          dismissBtn.addEventListener('click', function() { window.dismissError(item.id); });
+          row.appendChild(dismissBtn);
+
+          listEl.appendChild(row);
+        });
 
         if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
       }
@@ -1849,6 +1905,24 @@
         editor.setCursor(cur);
         isSwitchingTab = false;
       }
+      // Phase 2 / P13 + B01: a secondary edit can restructure lines and make
+      // previously computed search results stale. The same-tab sync above is
+      // guarded (isSwitchingTab), so the primary change handler's hooks do
+      // not run — handle both here.
+      if (splitTab.id === activeTabId) {
+        if (editor.lineCount() !== lastEditorLineCount) {
+          lastEditorLineCount = editor.lineCount();
+          splitTab.bookmarks = collectActiveBookmarks();
+        }
+      } else if (Array.isArray(splitTab.bookmarks)) {
+        // Split edits to a non-active tab: clamp persisted bookmark indices
+        // to the new line count (the tab's live markers are not rendered).
+        const newCount = splitTab.content.split('\n').length;
+        if (splitTab.bookmarks.some(function(l) { return l >= newCount; })) {
+          splitTab.bookmarks = splitTab.bookmarks.filter(function(l) { return l < newCount; });
+        }
+      }
+      if (searchResults.length) invalidateSearchResults();
       renderTabs();
       scheduleSave();
     });
@@ -1869,6 +1943,22 @@
       updateStatusMetrics();
       scheduleOutlineUpdate();
       scheduleSave();
+      // Phase 2 / P13: keep the persisted bookmark model in step with the live
+      // gutters whenever line structure changes (TextFX, Replace All, macro
+      // replay, bookmark-line deletion, undo/redo).
+      if (editor.lineCount() !== lastEditorLineCount) {
+        lastEditorLineCount = editor.lineCount();
+        tab.bookmarks = collectActiveBookmarks();
+      }
+      // Phase 2 / B01: previously computed search results must not appear
+      // current after any content change.
+      if (searchResults.length) invalidateSearchResults();
+      // Phase 2 / P08: keep the single-tab match count honest after edits
+      if (document.getElementById('findReplacePanel').classList.contains('show')) {
+        updateSearchResults();
+      }
+      // Phase 1 / P09: keep an open split pane showing this same tab in sync
+      syncSplitViewIfSameTab();
     });
 
     // Stage 2: live diff refresh (debounced 250ms) while compare mode is active
@@ -1967,6 +2057,7 @@
       editor.clearHistory();
     }
     isSwitchingTab = false;
+    lastEditorLineCount = editor.lineCount();
 
     document.getElementById('languageSelect').value = tab.mode;
 
@@ -2034,6 +2125,7 @@
       activeTabId = null;
       selectTab(nextId);
     }
+    invalidateSearchResults(); // Phase 2 / B01: closed-tab references must not stay clickable
     scheduleSave();
   }
 
@@ -2046,6 +2138,7 @@
       editor.setOption('mode', resolveCodeMirrorMode(tab.mode));
       document.getElementById('languageSelect').value = tab.mode;
     }
+    invalidateSearchResults(); // Phase 2 / B01: rendered file labels must not go stale
     renderTabs();
     renderSidebarFiles();
     populateSplitTabSelect();
@@ -2148,6 +2241,24 @@
     secondaryEditor.setOption('mode', resolveCodeMirrorMode(t.mode));
     isSwitchingTab = false;
     requestAnimationFrame(function() { secondaryEditor.refresh(); });
+  }
+
+  // Phase 1 / P09: with the same tab on both panes, primary edits must reach
+  // the secondary editor. A stale secondary value would otherwise be written
+  // back over the tab (and the primary editor) by the next split edit,
+  // silently discarding the primary edits.
+  function syncSplitViewIfSameTab() {
+    const pane = document.getElementById('secondaryPane');
+    if (!secondaryEditor || !pane || !pane.classList.contains('open')) return;
+    const splitId = document.getElementById('splitTabSelect').value;
+    if (splitId !== activeTabId) return;
+    const tab = getActiveTab();
+    if (!tab || secondaryEditor.getValue() === tab.content) return;
+    const cur = secondaryEditor.getCursor();
+    isSwitchingTab = true;
+    secondaryEditor.setValue(tab.content);
+    secondaryEditor.setCursor(cur);
+    isSwitchingTab = false;
   }
 
   // --------------------------------------------------------------------------
@@ -2262,31 +2373,75 @@
       editor.replaceSelection(transformed);
     } else {
       const cur = editor.getCursor();
+      // Phase 2 / P13: setValue replaces every line and CodeMirror drops
+      // gutter markers with them. Capture the old lines/bookmarks first and
+      // remap bookmarks by unchanged line content after the transform, so
+      // sorts/dedupe/blank-line removal shift them instead of silently
+      // discarding them; lines whose content disappeared lose their bookmark
+      // (defined policy).
+      const oldLines = editor.getValue().split('\n');
+      const oldBookmarks = collectActiveBookmarks();
       editor.setValue(transformed);
       editor.setCursor(cur);
+      if (oldBookmarks.length) {
+        const newLines = transformed.split('\n');
+        const used = new Set();
+        const remapped = [];
+        oldBookmarks.forEach(function(j) {
+          const text = oldLines[j];
+          for (let i = 0; i < newLines.length; i++) {
+            if (!used.has(i) && newLines[i] === text) { used.add(i); remapped.push(i); break; }
+          }
+        });
+        remapped.sort(function(a, b) { return a - b; }).forEach(function(l) {
+          editor.setGutterMarker(l, 'CodeMirror-bookmarks', makeBookmarkMarker());
+        });
+      }
     }
+    // Phase 2 / P13: transforms can delete or reorder lines; re-sync the
+    // persisted bookmark model with the live gutters.
+    const tab = getActiveTab();
+    if (tab) tab.bookmarks = collectActiveBookmarks();
+    lastEditorLineCount = editor.lineCount();
   }
 
+  // Phase 2 / P12: the complete, validated TextFX action set. Macro replay
+  // rejects unknown action names instead of silently erasing stored data.
+  const TEXTFX_ACTIONS = [
+    'sort-asc', 'sort-desc', 'remove-duplicates', 'trim-whitespace',
+    'remove-blank-lines', 'to-upper', 'to-lower', 'to-title', 'to-camel',
+    'format-json', 'minify-json', 'base64-encode', 'base64-decode',
+    'url-encode', 'url-decode'
+  ];
+
+  // Phase 2 / P12: every action reports success/failure so macro replay can
+  // stop at the first failed action instead of reporting a false success.
   function runTextFxAction(action) {
+    if (typeof action !== 'string' || TEXTFX_ACTIONS.indexOf(action) === -1) {
+      logError('TextFX', 'Unknown TextFX action: ' + String(action), '');
+      showToast('Unknown TextFX action: ' + String(action));
+      return false;
+    }
     if (isRecordingMacro) {
       macroActions.push(action);
     }
 
-    if (action === 'sort-asc') sortLines(false);
-    else if (action === 'sort-desc') sortLines(true);
-    else if (action === 'remove-duplicates') removeDuplicateLines();
-    else if (action === 'trim-whitespace') trimWhitespace();
-    else if (action === 'remove-blank-lines') removeBlankLines();
-    else if (action === 'to-upper') transformCase('upper');
-    else if (action === 'to-lower') transformCase('lower');
-    else if (action === 'to-title') transformCase('title');
-    else if (action === 'to-camel') transformCase('camel');
-    else if (action === 'format-json') formatJson(false);
-    else if (action === 'minify-json') formatJson(true);
-    else if (action === 'base64-encode') base64Convert(false);
-    else if (action === 'base64-decode') base64Convert(true);
-    else if (action === 'url-encode') urlConvert(false);
-    else if (action === 'url-decode') urlConvert(true);
+    if (action === 'sort-asc') return sortLines(false);
+    else if (action === 'sort-desc') return sortLines(true);
+    else if (action === 'remove-duplicates') return removeDuplicateLines();
+    else if (action === 'trim-whitespace') return trimWhitespace();
+    else if (action === 'remove-blank-lines') return removeBlankLines();
+    else if (action === 'to-upper') return transformCase('upper');
+    else if (action === 'to-lower') return transformCase('lower');
+    else if (action === 'to-title') return transformCase('title');
+    else if (action === 'to-camel') return transformCase('camel');
+    else if (action === 'format-json') return formatJson(false);
+    else if (action === 'minify-json') return formatJson(true);
+    else if (action === 'base64-encode') return base64Convert(false);
+    else if (action === 'base64-decode') return base64Convert(true);
+    else if (action === 'url-encode') return urlConvert(false);
+    else if (action === 'url-decode') return urlConvert(true);
+    return false;
   }
 
   function toggleMacroRecording() {
@@ -2304,20 +2459,42 @@
     }
   }
 
+  // Phase 2 / P12 policy: stop at the first failed action, report the step
+  // index/action, keep earlier mutations recoverable with one Undo (the whole
+  // replay runs inside one editor.operation), restore the prior recording
+  // state on every path (try/finally) and never append replayed actions.
   function playMacro() {
     if (!macroActions.length) {
       showToast('No macro actions recorded yet');
       return;
     }
     const wasRecording = isRecordingMacro;
-    isRecordingMacro = false;
-    editor.operation(function() {
-      macroActions.forEach(function(action) {
-        runTextFxAction(action);
+    isRecordingMacro = false; // replay never records itself
+    let stepIndex = -1;
+    let failureCause = null;
+    try {
+      editor.operation(function() {
+        for (let i = 0; i < macroActions.length; i++) {
+          stepIndex = i;
+          if (!runTextFxAction(macroActions[i])) {
+            failureCause = 'the action reported an error';
+            break;
+          }
+        }
+        if (!failureCause) stepIndex = -1; // all steps completed
       });
-    });
-    isRecordingMacro = wasRecording;
-    showToast('Played macro (' + macroActions.length + ' steps)');
+    } catch (e) {
+      if (stepIndex === -1) stepIndex = macroActions.length - 1;
+      failureCause = 'unexpected exception: ' + ((e && e.message) || e);
+      logError('Macro', 'Macro replay failed at step ' + (stepIndex + 1) + ' of ' + macroActions.length + ': ' + ((e && e.message) || e), '');
+    } finally {
+      isRecordingMacro = wasRecording;
+    }
+    if (failureCause) {
+      showToast('Macro stopped at step ' + (stepIndex + 1) + ' of ' + macroActions.length + ' (' + String(macroActions[stepIndex]) + '); earlier steps are recoverable with one Undo');
+    } else {
+      showToast('Played macro (' + macroActions.length + ' steps)');
+    }
   }
 
   function sortLines(descending) {
@@ -2328,6 +2505,7 @@
     });
     applyTransformedText(range, lines.join('\n'));
     showToast('Lines sorted ' + (descending ? 'Z → A' : 'A → Z'));
+    return true;
   }
 
   function removeDuplicateLines() {
@@ -2344,6 +2522,7 @@
     const removedCount = lines.length - unique.length;
     applyTransformedText(range, unique.join('\n'));
     showToast('Removed ' + removedCount + ' duplicate line(s)');
+    return true;
   }
 
   function trimWhitespace() {
@@ -2351,6 +2530,7 @@
     const lines = range.text.split('\n').map(function(l) { return l.trim(); });
     applyTransformedText(range, lines.join('\n'));
     showToast('Trimmed leading & trailing whitespace');
+    return true;
   }
 
   function removeBlankLines() {
@@ -2358,6 +2538,7 @@
     const lines = range.text.split('\n').filter(function(l) { return l.trim().length > 0; });
     applyTransformedText(range, lines.join('\n'));
     showToast('Removed empty lines');
+    return true;
   }
 
   function transformCase(type) {
@@ -2379,6 +2560,7 @@
     }
     applyTransformedText(range, res);
     showToast('Case converted to ' + type);
+    return true;
   }
 
   function formatJson(minify) {
@@ -2388,9 +2570,11 @@
       const res = minify ? JSON.stringify(parsed) : JSON.stringify(parsed, null, tabSize);
       applyTransformedText(range, res);
       showToast(minify ? 'JSON minified' : 'JSON formatted');
+      return true;
     } catch (e) {
       logError('JSON', 'JSON Parse Error: ' + e.message, range.text.slice(0, 100));
       showToast('Invalid JSON: ' + e.message);
+      return false; // Phase 2 / P12: caught failures signal replay to stop
     }
   }
 
@@ -2411,9 +2595,11 @@
       }
       applyTransformedText(range, res);
       showToast(decode ? 'Base64 decoded (UTF-8)' : 'Base64 encoded (UTF-8)');
+      return true;
     } catch (e) {
       logError('Base64', e.message, range.text.slice(0, 80));
       showToast('Base64 error: ' + e.message);
+      return false; // Phase 2 / P12: caught failures signal replay to stop
     }
   }
 
@@ -2423,22 +2609,35 @@
       const res = decode ? decodeURIComponent(range.text) : encodeURIComponent(range.text);
       applyTransformedText(range, res);
       showToast(decode ? 'URL decoded' : 'URL encoded');
+      return true;
     } catch (e) {
       logError('URL', e.message, range.text.slice(0, 80));
       showToast('URL conversion error: ' + e.message);
+      return false; // Phase 2 / P12: caught failures signal replay to stop
     }
   }
 
   // --------------------------------------------------------------------------
   // Fix 3 & 4: Advanced Find & Replace Controller (with Extended \n & Zero-Width Guard)
   // --------------------------------------------------------------------------
+  // Phase 2 / P08: extended escapes parse strictly left-to-right, so a doubled
+  // backslash keeps the following character literal (\\n is a literal
+  // backslash followed by 'n', not a newline).
   function parseExtendedEscapes(str) {
-    return str
-      .replace(/\\n/g, '\n')
-      .replace(/\\r/g, '\r')
-      .replace(/\\t/g, '\t')
-      .replace(/\\0/g, '\0')
-      .replace(/\\\\/g, '\\');
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charAt(i);
+      if (c === '\\' && i + 1 < str.length) {
+        const n = str.charAt(i + 1);
+        if (n === 'n') { out += '\n'; i++; continue; }
+        if (n === 'r') { out += '\r'; i++; continue; }
+        if (n === 't') { out += '\t'; i++; continue; }
+        if (n === '0') { out += '\0'; i++; continue; }
+        if (n === '\\') { out += '\\'; i++; continue; }
+      }
+      out += c;
+    }
+    return out;
   }
 
   function openFindDialog(showReplace) {
@@ -2461,6 +2660,89 @@
     editor.focus();
   }
 
+  // --------------------------------------------------------------------------
+  // Phase 2 / P06 + P08: one occurrence model shared by every consumer
+  // (single-tab count, forward/back navigation, Replace/Replace All,
+  // All Tabs and bookmark matches). Matching always runs against an immutable
+  // snapshot of the original document text; coordinates are zero-based
+  // CodeMirror {line, ch} positions (UTF-16 code units). Occurrences are
+  // non-overlapping, and replacement text is never searched again during one
+  // Replace All. Zero-width regex matches advance one code unit without
+  // skipping other positions on the same line (matchAll semantics).
+  // --------------------------------------------------------------------------
+  function comparePositions(a, b) {
+    if (a.line !== b.line) return a.line < b.line ? -1 : 1;
+    if (a.ch !== b.ch) return a.ch < b.ch ? -1 : 1;
+    return 0;
+  }
+
+  function findOccurrences(text, query) {
+    const src = String(text == null ? '' : text);
+    const lines = src.split('\n');
+    const lineStarts = new Array(lines.length);
+    let offset = 0;
+    for (let i = 0; i < lines.length; i++) {
+      lineStarts[i] = offset;
+      offset += lines[i].length + 1;
+    }
+
+    function toPos(index) {
+      let lo = 0, hi = lines.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid] <= index) lo = mid; else hi = mid - 1;
+      }
+      return { line: lo, ch: index - lineStarts[lo] };
+    }
+
+    const occurrences = [];
+    if (!query || query.type === 'invalid') return occurrences;
+
+    if (query.type === 'regex') {
+      const re = new RegExp(query.re.source, query.re.flags.indexOf('g') !== -1 ? query.re.flags : query.re.flags + 'g');
+      const matches = src.matchAll(re);
+      for (const m of matches) {
+        const from = toPos(m.index);
+        const to = toPos(m.index + m[0].length);
+        occurrences.push({
+          start: m.index, length: m[0].length, match: m,
+          line: from.line, ch: from.ch, endLine: to.line, endCh: to.ch,
+          text: lines[from.line] || ''
+        });
+      }
+    } else {
+      // G2-R01: case-insensitive literal matching runs the escaped needle as
+      // a JS /i regex directly against the ORIGINAL text. Lowercasing the
+      // document/query and reusing folded indexes is unsound wherever
+      // lowercasing changes UTF-16 length (e.g. U+0130 'İ' folds to two code
+      // units): every start/length below stays an original-text coordinate,
+      // so navigation, All Tabs, selected Replace and Replace All all consume
+      // the same correct ranges.
+      //
+      // Case-equivalence contract (JS /i WITHOUT the 'u' flag): canonical
+      // case folding only — a non-ASCII character whose folded form is an
+      // ASCII letter is NOT equivalent to it. '/s/i' does not match U+017F
+      // 'ſ' and '/k/i' does not match U+212A 'K' (unlike the previous
+      // lowercasing comparison, which matched both). Do not add the 'u' flag
+      // silently: it switches to full Unicode case folding and would change
+      // these results (a regression control asserts the non-equivalence).
+      const needle = String(query.needle);
+      if (needle.length) {
+        const re = new RegExp(escapeRegExp(needle), query.caseFold ? 'gi' : 'g');
+        for (const m of src.matchAll(re)) {
+          const from = toPos(m.index);
+          const to = toPos(m.index + m[0].length);
+          occurrences.push({
+            start: m.index, length: m[0].length, match: null,
+            line: from.line, ch: from.ch, endLine: to.line, endCh: to.ch,
+            text: lines[from.line] || ''
+          });
+        }
+      }
+    }
+    return occurrences;
+  }
+
   function getSearchQuery() {
     let text = document.getElementById('frFindInput').value;
     if (!text) return null;
@@ -2477,19 +2759,34 @@
     if (isRegex) {
       try {
         let pattern = text;
-        if (isWord) pattern = '\\b' + pattern + '\\b';
-        return new RegExp(pattern, isCase ? 'g' : 'gi');
+        if (isWord) {
+          // G2-R03: validate the ORIGINAL pattern with the intended flags
+          // BEFORE wrapping. A malformed pattern such as 'a)|(?:b' throws on
+          // its own but would compile after the wrapper ('\b(?:a)|(?:b)\b'),
+          // silently turning invalid input into a working search. The wrapper
+          // never invalidates a valid pattern, so this check is sufficient.
+          new RegExp(pattern, isCase ? 'g' : 'gi');
+          // G2-R03: boundaries must bound the WHOLE pattern as one expression.
+          // '\b' + 'a|b' + '\b' leaves each alternative unbounded on one side
+          // (embedded words match); a noncapturing group keeps user capture
+          // numbering intact.
+          pattern = '\\b(?:' + pattern + ')\\b';
+        }
+        // P08 contract: g for all occurrences, i for case folding; no implicit
+        // multiline flag — patterns can still express multiline matches via \n.
+        return { type: 'regex', re: new RegExp(pattern, isCase ? 'g' : 'gi'), literalReplacement: false };
       } catch (e) {
         logError('Regex', e.message, text);
-        return null;
+        return { type: 'invalid', message: e.message };
       }
-    } else {
-      if (isWord) {
-        const escaped = text.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-        return new RegExp('\\b' + escaped + '\\b', isCase ? 'g' : 'gi');
-      }
-      return { query: text, caseFold: !isCase };
     }
+    if (isWord) {
+      const escaped = escapeRegExp(text);
+      // Internal regex for whole-word occurrence semantics only; replacement
+      // text stays literal (P08: no accidental regex $-expansion).
+      return { type: 'regex', re: new RegExp('\\b' + escaped + '\\b', isCase ? 'g' : 'gi'), literalReplacement: true };
+    }
+    return { type: 'literal', needle: text, caseFold: !isCase };
   }
 
   function getReplaceString() {
@@ -2499,117 +2796,196 @@
   }
 
   function updateSearchResults() {
-    const query = getSearchQuery();
     const countEl = document.getElementById('frMatchesCount');
-    if (!query) {
-      countEl.textContent = 'No matches';
+    const query = getSearchQuery();
+    // B01: All-Tab rows must never outlive the query that produced them
+    invalidateSearchResults();
+    if (!query) { countEl.textContent = 'No query'; return; }
+    if (query.type === 'invalid') {
+      // P08: an invalid regex is distinct from a valid zero-result query
+      countEl.textContent = 'Invalid regex';
       return;
     }
-
-    let count = 0;
-    let cursor = editor.getSearchCursor(query.query ? query.query : query, { line: 0, ch: 0 }, query.caseFold);
-    while (cursor.findNext()) {
-      count++;
-      // Guard zero-width regex matches like ^ or $
-      const from = cursor.from();
-      const to = cursor.to();
-      if (from.line === to.line && from.ch === to.ch) {
-        if (from.line + 1 < editor.lineCount()) {
-          cursor = editor.getSearchCursor(query.query ? query.query : query, { line: from.line + 1, ch: 0 }, query.caseFold);
-        } else {
-          break;
-        }
-      }
-      if (count > 999) break;
-    }
-    countEl.textContent = count > 0 ? (count + (count > 999 ? '+' : '') + ' match' + (count === 1 ? '' : 'es')) : 'No matches';
+    const count = findOccurrences(editor.getValue(), query).length;
+    // P08: exact counts — no silent numeric cutoffs (the previous 999 cap
+    // misreported documents with more occurrences)
+    countEl.textContent = count === 0 ? 'No matches' : count + ' match' + (count === 1 ? '' : 'es');
   }
+
+  let lastZeroWidthFind = null; // P08: advance guard for zero-width navigation
 
   function findNext(reverse) {
     const query = getSearchQuery();
-    if (!query) return;
+    if (!query || query.type === 'invalid') return;
 
-    const searchTarget = query.query ? query.query : query;
-    const startPos = reverse ? editor.getCursor('from') : editor.getCursor('to');
-    let cursor = editor.getSearchCursor(searchTarget, startPos, query.caseFold);
-    let found = reverse ? cursor.findPrevious() : cursor.findNext();
+    const occurrences = findOccurrences(editor.getValue(), query);
+    if (!occurrences.length) { showToast('Phrase not found'); return; }
 
-    if (!found) {
-      cursor = editor.getSearchCursor(searchTarget, reverse ? { line: editor.lineCount(), ch: 0 } : { line: 0, ch: 0 }, query.caseFold);
-      found = reverse ? cursor.findPrevious() : cursor.findNext();
-    }
+    const isSameZeroWidth = function(o) {
+      return lastZeroWidthFind !== null &&
+        o.line === lastZeroWidthFind.line && o.ch === lastZeroWidthFind.ch &&
+        o.endLine === lastZeroWidthFind.endLine && o.endCh === lastZeroWidthFind.endCh;
+    };
 
-    if (found) {
-      editor.setSelection(cursor.from(), cursor.to());
-      editor.scrollIntoView({ from: cursor.from(), to: cursor.to() }, 60);
+    let target = null;
+    if (reverse) {
+      const fromPos = editor.getCursor('from');
+      for (let i = occurrences.length - 1; i >= 0; i--) {
+        if (comparePositions({ line: occurrences[i].line, ch: occurrences[i].ch }, fromPos) < 0) { target = occurrences[i]; break; }
+      }
+      if (!target) target = occurrences[occurrences.length - 1];
     } else {
-      showToast('Phrase not found');
+      const toPos = editor.getCursor('to');
+      for (let i = 0; i < occurrences.length; i++) {
+        const o = occurrences[i];
+        if (comparePositions({ line: o.line, ch: o.ch }, toPos) < 0) continue;
+        if (isSameZeroWidth(o)) continue; // do not re-find the zero-width match at the cursor
+        target = o; break;
+      }
+      if (!target) {
+        target = occurrences.find(function(o) { return !isSameZeroWidth(o); }) || occurrences[0];
+      }
     }
+    lastZeroWidthFind = target.length === 0
+      ? { line: target.line, ch: target.ch, endLine: target.endLine, endCh: target.endCh }
+      : null;
+    editor.setSelection({ line: target.line, ch: target.ch }, { line: target.endLine, ch: target.endCh });
+    editor.scrollIntoView({ from: { line: target.line, ch: target.ch }, to: { line: target.endLine, ch: target.endCh } }, 60);
+  }
+
+  // Exact JavaScript String.replace substitution-token semantics for one
+  // known match: $$, $&, $`, $', $1..$99, $<name> (G2-R02: Single Replace
+  // must agree with Replace All, which delegates to the engine itself).
+  // GetSubstitution rules implemented below:
+  //  - capture existence is decided by the capture COUNT (occ.match.length-1),
+  //    not by the captured value: an existing-but-unmatched group ($2 in
+  //    '(a)|(b)' on 'a') substitutes the empty string;
+  //  - $0 and $00 are literal ($0 is not a capture reference in JS);
+  //  - a two-digit token with no such group falls back to its first digit
+  //    plus the remaining digit as literal text ($10 with one group -> $1+'0');
+  //  - $<name> with a closing '>': consumed as ONE token only when the match
+  //    HAS a groups object (absent name -> empty string); when the pattern
+  //    has no named captures the literal '$<' prefix is emitted and scanning
+  //    CONTINUES inside the span, so later tokens there still expand
+  //    ('$<x$1>' on '(a)' -> '$<xa>');
+  //  - '$<' with no closing '>' is always a literal '$<' prefix and scanning
+  //    continues (native behavior with and without named captures).
+  function expandRegexReplacement(occ, src, replacement) {
+    const rep = String(replacement);
+    const ngroups = occ.match.length - 1;
+    let out = '';
+    let i = 0;
+    while (i < rep.length) {
+      if (rep.charAt(i) !== '$' || i === rep.length - 1) {
+        out += rep.charAt(i); i++; continue;
+      }
+      const tok = rep.charAt(i + 1);
+      if (tok === '$') { out += '$'; i += 2; }
+      else if (tok === '&') { out += occ.match[0]; i += 2; }
+      else if (tok === '`') { out += src.slice(0, occ.start); i += 2; }
+      else if (tok === "'") { out += src.slice(occ.start + occ.length); i += 2; }
+      else if (tok === '<') {
+        const gt = rep.indexOf('>', i + 2);
+        if (gt !== -1 && occ.match.groups) {
+          const g = occ.match.groups[rep.slice(i + 2, gt)];
+          out += g === undefined ? '' : g;
+          i = gt + 1;
+        } else {
+          out += '$<'; i += 2; // no named captures or no '>': literal prefix, keep scanning
+        }
+      }
+      else if (tok >= '0' && tok <= '9') {
+        const twoDigit = i + 2 < rep.length && rep.charAt(i + 2) >= '0' && rep.charAt(i + 2) <= '9';
+        const digits = twoDigit ? rep.substr(i + 1, 2) : tok;
+        const nn = parseInt(digits, 10);
+        if (nn >= 1 && nn <= ngroups) {
+          const g = occ.match[nn];
+          out += g === undefined ? '' : g;
+        } else if (twoDigit && digits.charAt(0) !== '0') {
+          const n1 = parseInt(digits.charAt(0), 10); // fallback: $n + literal digit
+          if (n1 >= 1 && n1 <= ngroups) {
+            const g = occ.match[n1];
+            out += (g === undefined ? '' : g) + digits.charAt(1);
+          } else {
+            out += '$' + digits; // e.g. $10 with no group 1: fully literal
+          }
+        } else {
+          out += '$' + digits; // $0, $00, or $n beyond the capture count: literal
+        }
+        i += 1 + digits.length;
+      }
+      else { out += '$'; i++; }
+    }
+    return out;
+  }
+
+  function buildLiteralReplacement(src, occurrences, replaceText) {
+    // One pass over the immutable snapshot; inserted text is never searched
+    // again (P08: replacing 'a' with 'aa' on 'a' is exactly one replacement).
+    let out = '';
+    let last = 0;
+    occurrences.forEach(function(o) {
+      out += src.slice(last, o.start);
+      out += replaceText;
+      last = o.start + o.length;
+    });
+    out += src.slice(last);
+    return out;
   }
 
   function replaceMatch() {
-    const replaceText = getReplaceString();
     const query = getSearchQuery();
-    if (!query) return;
+    if (!query || query.type === 'invalid') return;
+    const replaceText = getReplaceString();
 
-    const sel = editor.getSelection();
-    if (sel) {
-      const isRegex = document.getElementById('frRegexBtn').classList.contains('active');
-      if (isRegex && query instanceof RegExp) {
-        const testRe = new RegExp('^(?:' + query.source + ')$', query.ignoreCase ? 'i' : '');
-        if (testRe.test(sel)) {
-          editor.replaceSelection(sel.replace(testRe, replaceText));
-          findNext(false);
-          updateSearchResults();
-          return;
-        }
-      } else {
-        const target = query.query !== undefined ? query.query : '';
-        const matches = query.caseFold ? (sel.toLowerCase() === target.toLowerCase()) : (sel === target);
-        if (matches) {
-          editor.replaceSelection(replaceText);
-          findNext(false);
-          updateSearchResults();
-          return;
-        }
-      }
+    const selFrom = editor.getCursor('from');
+    const selTo = editor.getCursor('to');
+    const occurrences = findOccurrences(editor.getValue(), query);
+    // P08: a selection is replaceable only when it IS a valid occurrence of
+    // the current query in full-document context — selecting 'cat' inside
+    // 'scatter' is not a valid whole-word replacement.
+    const target = occurrences.find(function(o) {
+      return o.line === selFrom.line && o.ch === selFrom.ch &&
+             o.endLine === selTo.line && o.endCh === selTo.ch;
+    });
+    if (target) {
+      const replacement = (query.type === 'regex' && !query.literalReplacement)
+        ? expandRegexReplacement(target, editor.getValue(), replaceText)
+        : replaceText;
+      editor.replaceSelection(replacement);
     }
     findNext(false);
+    updateSearchResults();
   }
 
-  // Fix 3: Guard Replace All against zero-width regex infinite loops
   function replaceAllMatches() {
-    const replaceText = getReplaceString();
     const query = getSearchQuery();
-    if (!query) return;
+    if (!query || query.type === 'invalid') return;
+    const replaceText = getReplaceString();
+    const src = editor.getValue();
+    const occurrences = findOccurrences(src, query);
 
-    const isRegex = document.getElementById('frRegexBtn').classList.contains('active');
-    if (isRegex && query instanceof RegExp) {
-      const src = editor.getValue();
-      const matches = src.match(query);
-      const count = matches ? matches.length : 0;
-      if (count > 0) {
-        const cur = editor.getCursor();
-        editor.setValue(src.replace(query, replaceText));
+    let newText = null;
+    if (occurrences.length) {
+      if (query.type === 'regex' && !query.literalReplacement) {
+        // Exact JS String.replace semantics ($$, $&, $`, $', $n, $<name>);
+        // the engine also advances zero-width matches safely (P2-07)
+        const re = new RegExp(query.re.source, query.re.flags);
+        newText = src.replace(re, replaceText);
+      } else {
+        // Literal replacement (including whole-word literal mode): no
+        // $-expansion, non-overlapping single pass (P2-16), no silent
+        // 10,000 cutoff — counts and replacements are exact.
+        newText = buildLiteralReplacement(src, occurrences, replaceText);
+      }
+      const cur = editor.getCursor();
+      editor.operation(function() {
+        editor.setValue(newText); // one logical undoable operation (P13)
         editor.setCursor(cur);
-      }
-      updateSearchResults();
-      showToast('Replaced ' + count + ' occurrences');
-      return;
+      });
     }
-
-    const searchTarget = query.query ? query.query : query;
-    let count = 0;
-    editor.operation(function() {
-      const cursor = editor.getSearchCursor(searchTarget, { line: 0, ch: 0 }, query.caseFold);
-      while (cursor.findNext()) {
-        cursor.replace(replaceText);
-        count++;
-        if (count > 10000) break;
-      }
-    });
     updateSearchResults();
-    showToast('Replaced ' + count + ' occurrences');
+    showToast('Replaced ' + occurrences.length + ' occurrence' + (occurrences.length === 1 ? '' : 's'));
   }
 
   // --------------------------------------------------------------------------
@@ -2681,25 +3057,20 @@
       showToast('Enter a search query first (Ctrl+F)');
       return;
     }
-    const searchTarget = query.query ? query.query : query;
-    const lines = editor.getValue().split('\n');
+    if (query.type === 'invalid') {
+      showToast('Invalid regex');
+      return;
+    }
+    // P06/P08: bookmark lines from the shared occurrence model, so Mark Lines
+    // agrees with count/navigation/All-Tabs semantics
+    const occurrences = findOccurrences(editor.getValue(), query);
+    const markedLines = new Set(occurrences.map(function(o) { return o.line; }));
     let marked = 0;
-    lines.forEach(function(lineText, idx) {
-      let found = false;
-      if (query instanceof RegExp) {
-        const re = new RegExp(query.source, query.flags.includes('g') ? query.flags : query.flags + 'g');
-        found = re.test(lineText);
-      } else {
-        found = query.caseFold
-          ? lineText.toLowerCase().includes(searchTarget.toLowerCase())
-          : lineText.includes(searchTarget);
-      }
-      if (found) {
-        const info = editor.lineInfo(idx);
-        if (!info.gutterMarkers || !info.gutterMarkers['CodeMirror-bookmarks']) {
-          editor.setGutterMarker(idx, 'CodeMirror-bookmarks', makeBookmarkMarker());
-          marked++;
-        }
+    markedLines.forEach(function(line) {
+      const info = editor.lineInfo(line);
+      if (info && (!info.gutterMarkers || !info.gutterMarkers['CodeMirror-bookmarks'])) {
+        editor.setGutterMarker(line, 'CodeMirror-bookmarks', makeBookmarkMarker());
+        marked++;
       }
     });
     const tab = getActiveTab();
@@ -2735,11 +3106,22 @@
     editor.operation(function() {
       for (let i = bookmarks.length - 1; i >= 0; i--) {
         const line = bookmarks[i];
-        editor.replaceRange('', { line: line, ch: 0 }, { line: line + 1, ch: 0 });
+        // Phase 2 / P13: delete the line together with its separating newline.
+        // The previous {line + 1} end position was out of bounds for the last
+        // line, which deleted only the text and left the line and its marker.
+        if (line + 1 < editor.lineCount()) {
+          editor.replaceRange('', { line: line, ch: 0 }, { line: line + 1, ch: 0 });
+        } else if (line > 0) {
+          const prevEnd = editor.getLine(line - 1).length;
+          editor.replaceRange('', { line: line - 1, ch: prevEnd }, { line: line, ch: editor.getLine(line).length });
+        } else {
+          editor.replaceRange('', { line: 0, ch: 0 }, { line: 0, ch: editor.getLine(0).length });
+        }
       }
     });
     const tab = getActiveTab();
     if (tab) tab.bookmarks = [];
+    lastEditorLineCount = editor.lineCount();
     scheduleSave();
     showToast('Deleted ' + bookmarks.length + ' bookmarked line' + (bookmarks.length === 1 ? '' : 's') + ' (Ctrl+Z restores all)');
   }
@@ -2763,17 +3145,6 @@
     return str.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
   }
 
-  function lineMatchesQuery(lineText, query) {
-    if (query instanceof RegExp) {
-      const re = new RegExp(query.source, query.flags.includes('g') ? query.flags : query.flags + 'g');
-      return re.test(lineText);
-    }
-    const target = query.query !== undefined ? query.query : query;
-    return query.caseFold
-      ? lineText.toLowerCase().includes(String(target).toLowerCase())
-      : lineText.includes(target);
-  }
-
   function findInAllOpenTabs() {
     const activeTab = getActiveTab();
     if (activeTab && editor) activeTab.content = editor.getValue();
@@ -2783,29 +3154,18 @@
       showToast('Enter a search query first');
       return;
     }
+    if (query.type === 'invalid') {
+      showToast('Invalid regex');
+      return;
+    }
 
+    // P06: All Tabs uses the same occurrence model as the single-tab count —
+    // every occurrence on every line is reported, not one hit per line.
     const results = [];
     tabs.forEach(function(tab) {
-      const lines = (tab.content || '').split('\n');
-      const matches = [];
-      lines.forEach(function(lineText, lineIdx) {
-        let matchCol = -1;
-        if (query instanceof RegExp) {
-          const re = new RegExp(query.source, query.flags.replace('g', ''));
-          const m = lineText.match(re);
-          if (m) matchCol = m.index;
-        } else {
-          const target = query.query !== undefined ? query.query : query;
-          matchCol = query.caseFold
-            ? lineText.toLowerCase().indexOf(String(target).toLowerCase())
-            : lineText.indexOf(target);
-        }
-        if (matchCol !== -1) {
-          matches.push({ line: lineIdx, ch: matchCol, text: lineText });
-        }
-      });
-      if (matches.length) {
-        results.push({ tabId: tab.id, fileName: tab.name, matches: matches });
+      const occurrences = findOccurrences(tab.content || '', query);
+      if (occurrences.length) {
+        results.push({ tabId: tab.id, fileName: tab.name, matches: occurrences });
       }
     });
 
@@ -2835,25 +3195,18 @@
     }
     if (statusText) statusText.textContent = 'Search: ' + totalHits;
 
+    if (!listEl) return;
+    // B01: every render fully replaces the previous result set — groups and
+    // rows alike; nothing accumulates across searches and Clear removes all
+    // stale click targets.
+    listEl.innerHTML = '';
     if (!results.length) {
       if (emptyEl) emptyEl.style.display = 'block';
-      if (listEl) listEl.querySelectorAll('.search-results-group').forEach(function(g) { g.remove(); });
       return;
     }
     if (emptyEl) emptyEl.style.display = 'none';
-    if (!listEl) return;
 
-    listEl.querySelectorAll('.search-results-group').forEach(function(g) { g.remove(); });
-
-    const query = getSearchQuery();
-    let hitRe = null;
-    if (query instanceof RegExp) {
-      hitRe = new RegExp('(' + query.source + ')', query.flags.replace('g', ''));
-    } else if (query) {
-      const target = query.query !== undefined ? query.query : query;
-      hitRe = new RegExp('(' + escapeRegExp(String(target)) + ')', query.caseFold ? 'i' : '');
-    }
-
+    const CONTEXT = 60; // excerpt half-window around the hit (P2-13)
     results.forEach(function(group) {
       const groupEl = document.createElement('div');
       groupEl.className = 'search-results-group';
@@ -2863,21 +3216,41 @@
       group.matches.forEach(function(match) {
         const row = document.createElement('div');
         row.className = 'search-result-row';
-        const snippet = match.text.slice(0, 200);
-        let html = '<span class="search-result-line">Line ' + (match.line + 1) + ':</span> ';
-        if (hitRe) {
-          html += escapeHtml(snippet).replace(hitRe, '<span class="search-result-hit">$1</span>');
-        } else {
-          html += escapeHtml(snippet);
+
+        const lineLabel = document.createElement('span');
+        lineLabel.className = 'search-result-line';
+        lineLabel.textContent = 'Line ' + (match.line + 1) + ': ';
+        row.appendChild(lineLabel);
+
+        // P07: the snippet is built from source text via text nodes and the
+        // highlight comes from the match range — the query never runs over
+        // escaped entities and source text is never parsed as HTML/JS.
+        const lineText = match.text || '';
+        const hitEndInLine = match.endLine === match.line
+          ? Math.min(match.endCh, lineText.length)
+          : lineText.length;
+        const ctxStart = Math.max(0, match.ch - CONTEXT);
+        const ctxEnd = Math.min(lineText.length, hitEndInLine + CONTEXT);
+        if (ctxStart > 0) row.appendChild(document.createTextNode('…'));
+        row.appendChild(document.createTextNode(lineText.slice(ctxStart, match.ch)));
+        if (hitEndInLine > match.ch) {
+          const hit = document.createElement('span');
+          hit.className = 'search-result-hit';
+          hit.textContent = lineText.slice(match.ch, hitEndInLine);
+          row.appendChild(hit);
         }
-        row.innerHTML = html;
+        row.appendChild(document.createTextNode(lineText.slice(hitEndInLine, ctxEnd)));
+        if (ctxEnd < lineText.length) row.appendChild(document.createTextNode('…'));
+
+        // True original coordinates, independent of excerpt truncation (P2-13);
+        // identity is the tab ID, so duplicate filenames are safe.
         row.title = group.fileName + ' line ' + (match.line + 1);
-        row.onclick = function() {
+        row.addEventListener('click', function() {
           selectTab(group.tabId);
-          editor.setCursor({ line: match.line, ch: match.ch });
+          editor.setSelection({ line: match.line, ch: match.ch }, { line: match.endLine, ch: match.endCh });
           editor.scrollIntoView({ line: match.line, ch: match.ch }, 80);
           editor.focus();
-        };
+        });
         listEl.appendChild(row);
       });
     });
@@ -2890,6 +3263,15 @@
     const shouldOpen = typeof force === 'boolean' ? force : !isOpen;
     drawer.style.display = shouldOpen ? 'flex' : 'none';
     if (editor) requestAnimationFrame(function() { editor.refresh(); });
+  }
+
+  // Phase 2 / B01: previously computed results must never appear current
+  // after content, query or document-identity changes. Invalidation clears
+  // groups and rows together and reports a truthful zero.
+  function invalidateSearchResults() {
+    if (!searchResults.length) return;
+    searchResults = [];
+    renderSearchResults([]);
   }
 
   function clearSearchResults() {
@@ -3049,61 +3431,280 @@
     saveTimer = setTimeout(persistState, 800);
   }
 
+  let storageWarningShown = false;
+
+  function buildWorkspaceData() {
+    // R02-RL: while the recovery guard is armed, record durably which tab
+    // carries the last retained raw copy. On reload this metadata re-arms the
+    // guard, so recovery-pending protection survives a fresh page session.
+    let recoveryTabId = null;
+    if (recoveryGuardRaw !== null) {
+      const carrier = tabs.find(function(t) { return t && t.content === recoveryGuardRaw; });
+      if (carrier) recoveryTabId = carrier.id;
+    }
+    return {
+      activeTabId: activeTabId,
+      wordWrap: wordWrap,
+      tabSize: tabSize,
+      lineEnding: lineEnding,
+      macroActions: macroActions,
+      recoveryTabId: recoveryTabId,
+      tabs: tabs.map(function(t) {
+        return {
+          id: t.id,
+          name: t.name,
+          content: t.content,
+          savedContent: t.savedContent,
+          mode: t.mode,
+          dirty: t.dirty,
+          bookmarks: Array.isArray(t.bookmarks) ? t.bookmarks : []
+        };
+      }),
+      showSymbolsActive: showSymbolsActive,
+      rulerMode: rulerMode
+    };
+  }
+
+  // R02: while the original raw payload has no verified retained copy
+  // (recovery key or recovery tab), persistState must not replace it.
+  // R02-RL: the in-memory flag alone is re-armed after every reload from the
+  // durable recoveryTabId metadata in the persisted workspace, so the
+  // protection holds across page sessions while the recovery tab is the only
+  // retained copy of the original.
+  let recoveryGuardRaw = null;
+  let recoveryBlockedWarningShown = false;
+
   function persistState() {
+    if (recoveryGuardRaw !== null && !isRecoveryPayloadRetained(recoveryGuardRaw)) {
+      // Last chance to retain the original outside the workspace key
+      if (preserveRecoveryPayload(recoveryGuardRaw)) {
+        recoveryGuardRaw = null;
+      } else {
+        logError('Storage', 'Workspace autosave blocked: the original saved state could not be backed up. Keep the workspace-recovery.json tab (or use Download Workspace Backup) before closing it.', '');
+        if (!recoveryBlockedWarningShown) {
+          recoveryBlockedWarningShown = true;
+          showToast('Autosave blocked: the original data would be lost. Keep or export the workspace-recovery.json tab.');
+        }
+        return;
+      }
+    }
     try {
-      const data = {
-        activeTabId: activeTabId,
-        wordWrap: wordWrap,
-        tabSize: tabSize,
-        lineEnding: lineEnding,
-        macroActions: macroActions,
-        tabs: tabs.map(function(t) {
-          return {
-            id: t.id,
-            name: t.name,
-            content: t.content,
-            savedContent: t.savedContent,
-            mode: t.mode,
-            dirty: t.dirty,
-            bookmarks: Array.isArray(t.bookmarks) ? t.bookmarks : []
-          };
-        }),
-        showSymbolsActive: showSymbolsActive,
-        rulerMode: rulerMode
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildWorkspaceData()));
+      storageWarningShown = false;
     } catch (e) {
       logError('Storage', 'Failed to persist workspace state: ' + e.message, '');
-      showToast('Storage quota warning: ' + e.message);
+      if (!storageWarningShown) {
+        storageWarningShown = true;
+        showToast('Storage warning: browser could not save the workspace. Use Download Workspace Backup (Command Palette) to keep a copy.');
+      }
     }
   }
 
-  function loadState() {
+  // Phase 1 / P03 recovery action: export the live workspace when localStorage fails
+  function downloadWorkspaceBackup() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed.tabs && parsed.tabs.length) {
-          tabs = parsed.tabs;
+      triggerTextDownload('notepad-studio-workspace-backup.json', JSON.stringify(buildWorkspaceData(), null, 2), 'application/json');
+      showToast('Workspace backup download started');
+    } catch (err) {
+      logError('Storage', 'Workspace backup download failed: ' + (err.message || err), '');
+      showToast('Workspace backup download failed');
+    }
+  }
+
+  const RECOVERY_KEY = STORAGE_KEY + '_recovery';
+  const PERSISTED_MODES = ['text', 'javascript', 'json', 'python', 'htmlmixed', 'xml', 'css', 'markdown', 'yaml', 'sql', 'text/x-csrc', 'shell'];
+
+  // Phase 1 / P16: coerce persisted values without inventing or discarding data
+  function coercePersistedString(value) {
+    if (value == null) return '';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return '';
+  }
+
+  function sanitizePersistedTab(rawTab, usedIds) {
+    if (!rawTab || typeof rawTab !== 'object' || Array.isArray(rawTab)) return null;
+    let repaired = false;
+
+    let id = rawTab.id;
+    if (typeof id !== 'string' || !id || usedIds.has(id)) {
+      id = uid();
+      repaired = true;
+    }
+    let name = rawTab.name;
+    if (typeof name !== 'string' || !name.trim()) {
+      name = 'untitled.txt';
+      repaired = true;
+    }
+    const content = coercePersistedString(rawTab.content);
+    const savedContent = coercePersistedString(rawTab.savedContent);
+    if (content !== rawTab.content || savedContent !== rawTab.savedContent) repaired = true;
+
+    let mode = rawTab.mode;
+    if (typeof mode !== 'string' || PERSISTED_MODES.indexOf(mode) === -1) {
+      mode = detectMode(name);
+      repaired = true;
+    }
+
+    const bookmarkLines = [];
+    if (Array.isArray(rawTab.bookmarks)) {
+      rawTab.bookmarks.forEach(function(b) {
+        const line = Math.floor(Number(b));
+        if (Number.isFinite(line) && line >= 0) bookmarkLines.push(line);
+      });
+      if (bookmarkLines.length !== rawTab.bookmarks.length) repaired = true;
+    } else if (rawTab.bookmarks != null) {
+      repaired = true;
+    }
+
+    const tab = createTab(name, content, mode);
+    tab.id = id;
+    tab.savedContent = savedContent;
+    tab.dirty = content !== savedContent;
+    tab.bookmarks = bookmarkLines;
+    return { tab: tab, repaired: repaired };
+  }
+
+  // Phase 1 / P03: keep the unusable payload recoverable before any autosave overwrites it.
+  // R02: callers must know whether a retained copy actually exists — a failed
+  // backup write is reported, never swallowed as success.
+  function preserveRecoveryPayload(raw) {
+    try {
+      localStorage.setItem(RECOVERY_KEY, raw);
+      return true;
+    } catch (e) {
+      logError('Storage', 'Recovery backup could not be stored by the browser: ' + ((e && e.message) ? e.message : e), '');
+      return false;
+    }
+  }
+
+  // R02: a retained copy exists when the recovery key holds the exact raw
+  // payload, or an open tab still carries it verbatim.
+  function isRecoveryPayloadRetained(raw) {
+    try {
+      if (localStorage.getItem(RECOVERY_KEY) === raw) return true;
+    } catch (e) {}
+    return tabs.some(function(t) { return t && t.content === raw; });
+  }
+
+  // R02: recovery route of last resort — the raw payload stays visible and
+  // exportable inside the workspace itself.
+  function pushRecoveryTab(raw) {
+    const exists = tabs.some(function(t) {
+      return t.name === 'workspace-recovery.json' && t.content === raw;
+    });
+    if (!exists) tabs.push(createTab('workspace-recovery.json', raw, 'json'));
+  }
+
+  // R02-RL: reconstruct recovery-pending protection from the persisted
+  // workspace. When the guard was armed, buildWorkspaceData recorded which
+  // tab carried the last retained raw copy; a fresh page session must re-arm
+  // the guard from that durable metadata unless the recovery key verifiably
+  // holds the same payload. A session-only flag is insufficient: a previously
+  // persisted workspace containing a valid recovery tab loads without repair,
+  // so without this reconstruction a reload would drop the protection.
+  function restoreRecoveryGuardAfterReload(parsed) {
+    let pending = null;
+    if (typeof parsed.recoveryTabId === 'string') {
+      pending = tabs.find(function(t) { return t && t.id === parsed.recoveryTabId; }) || null;
+    }
+    if (!pending) {
+      // Durable metadata absent (e.g. persisted by an older flow): the
+      // workspace-recovery.json tab is the recovery route of last resort.
+      pending = tabs.find(function(t) { return t && t.name === 'workspace-recovery.json'; }) || null;
+    }
+    if (!pending || typeof pending.content !== 'string') return;
+    try {
+      if (localStorage.getItem(RECOVERY_KEY) === pending.content) return; // backup verifiably retained
+    } catch (e) { /* unreadable key: treat the copy as not retained */ }
+    recoveryGuardRaw = pending.content;
+  }
+
+  function loadState() {
+    let raw = null;
+    try { raw = localStorage.getItem(STORAGE_KEY); } catch (e) { raw = null; }
+
+    if (raw) {
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.tabs) && parsed.tabs.length) {
+        const usedIds = new Set();
+        const sanitizedTabs = [];
+        let repairedSomething = false;
+        parsed.tabs.forEach(function(rawTab) {
+          const result = sanitizePersistedTab(rawTab, usedIds);
+          if (result) {
+            usedIds.add(result.tab.id);
+            sanitizedTabs.push(result.tab);
+            if (result.repaired) repairedSomething = true;
+          } else {
+            // R01: a dropped entry is destructive normalization — it is a repair
+            repairedSomething = true;
+          }
+        });
+
+        if (sanitizedTabs.length) {
+          tabs = sanitizedTabs;
           wordWrap = !!parsed.wordWrap;
-          tabSize = parsed.tabSize || 2;
-          lineEnding = parsed.lineEnding || 'CRLF';
-          macroActions = Array.isArray(parsed.macroActions) ? parsed.macroActions : [];
+          tabSize = [2, 4, 8].indexOf(parsed.tabSize) !== -1 ? parsed.tabSize : 2;
+          lineEnding = parsed.lineEnding === 'LF' ? 'LF' : 'CRLF';
+          macroActions = Array.isArray(parsed.macroActions)
+            ? parsed.macroActions.filter(function(a) { return typeof a === 'string'; })
+            : [];
           showSymbolsActive = !!parsed.showSymbolsActive;
           rulerMode = parsed.rulerMode === 1 || parsed.rulerMode === 2 ? parsed.rulerMode : 0;
-          tabs.forEach(function(t) {
-            if (!Array.isArray(t.bookmarks)) t.bookmarks = [];
-          });
-          activeTabId = parsed.activeTabId || tabs[0].id;
+          activeTabId = typeof parsed.activeTabId === 'string' && usedIds.has(parsed.activeTabId)
+            ? parsed.activeTabId
+            : tabs[0].id;
+
+          if (repairedSomething) {
+            // R02: only claim a retained backup when the recovery key write
+            // verifiably succeeded; otherwise keep the raw payload inside the
+            // workspace and guard it from replacement autosave.
+            if (preserveRecoveryPayload(raw)) {
+              logError('Storage', 'Saved workspace contained invalid entries; they were repaired. A backup of the original state was kept.', raw.slice(0, 100));
+              showToast('Workspace state was repaired; original backup stored in recovery key.');
+            } else {
+              recoveryGuardRaw = raw;
+              pushRecoveryTab(raw);
+              logError('Storage', 'Saved workspace contained invalid entries; they were repaired, but the browser refused the recovery-key backup. The original data is kept in the workspace-recovery.json tab — do not close it without exporting. Autosave is blocked while the original is not backed up.', raw.slice(0, 100));
+              showToast('Workspace repaired; recovery backup failed — original preserved as workspace-recovery.json tab.');
+            }
+          } else {
+            // R02-RL: a clean load never repair-arms the in-memory guard, so
+            // recovery-pending protection must be reconstructed from the
+            // durable workspace metadata (or fall back to a persisted
+            // workspace-recovery.json tab) whenever no backup is retained.
+            restoreRecoveryGuardAfterReload(parsed);
+          }
           return;
         }
+
+        // R02: track failed key writes on every recovery path
+        if (!preserveRecoveryPayload(raw)) recoveryGuardRaw = raw;
+        logError('Storage', 'Saved workspace contained no usable documents. Starter tabs were restored and the original data was preserved for recovery.', raw.slice(0, 100));
+        showToast('Saved workspace could not be loaded; original data preserved as workspace-recovery.json tab.');
+      } else if (parsed === null) {
+        if (!preserveRecoveryPayload(raw)) recoveryGuardRaw = raw;
+        logError('Storage', 'Saved workspace data is corrupt and could not be parsed. Starter tabs were restored and the original data was preserved for recovery.', raw.slice(0, 100));
+        showToast('Saved workspace is unreadable; original data preserved as workspace-recovery.json tab.');
+      } else {
+        if (!preserveRecoveryPayload(raw)) recoveryGuardRaw = raw;
+        logError('Storage', 'Saved data is not a valid workspace state. Starter tabs were restored and the original data was preserved for recovery.', raw.slice(0, 100));
+        showToast('Saved data is not a valid workspace; original data preserved as workspace-recovery.json tab.');
       }
-    } catch (e) {}
+    }
 
     tabs = getStarterTabsData().map(function(st) {
       return createTab(st.name, st.content, st.mode);
     });
     activeTabId = tabs[0].id;
+
+    if (raw) {
+      // P03: surface the unusable payload as an editable, savable tab instead of discarding it
+      pushRecoveryTab(raw);
+    }
   }
 
   function getStarterTabsData() {
@@ -3239,43 +3840,167 @@ function calculateChecksum(payload) {
     showToast('Exported Unified Diff: ' + diffFilename);
   }
 
-  // Fix 5: Normalize CRLF vs LF line endings on file save
-  function saveActiveFile() {
-    const tab = getActiveTab();
-    if (!tab || !editor) return;
+  // Phase 1 / P11: one explicit line-ending policy for every save path
+  function normalizeLineEndingsForSave(text) {
+    if (lineEnding === 'CRLF') return text.replace(/\r?\n/g, '\r\n');
+    return text.replace(/\r\n/g, '\n');
+  }
 
-    tab.savedContent = editor.getValue();
-    tab.dirty = false;
-    updateSaveIndicator(false);
-    renderTabs();
-    renderSidebarFiles();
-    persistState();
-
-    const normalizedContent = lineEnding === 'CRLF'
-      ? tab.savedContent.replace(/\r?\n/g, '\r\n')
-      : tab.savedContent.replace(/\r\n/g, '\n');
-
-    const blob = new Blob([normalizedContent], { type: 'text/plain;charset=utf-8' });
+  function triggerTextDownload(filename, text, mime) {
+    const blob = new Blob([text], { type: (mime || 'text/plain') + ';charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = tab.name;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }
 
-    showToast('Saved & downloaded ' + tab.name + ' (' + lineEnding + ')');
-    document.title = tab.name + ' - Notepad++ Studio';
+  // Fix 5 / Phase 1 P01: the fallback path only *initiates* a browser download.
+  // It is not disk-write confirmation, so dirty state is deliberately unchanged.
+  // R03: failure fallbacks pass { tab, content } so the requested save's
+  // original document/bytes are downloaded — never the currently active tab.
+  function saveActiveFile(requested) {
+    const req = requested || {};
+    const tab = req.tab || getActiveTab();
+    if (!tab) return;
+
+    let content;
+    if (typeof req.content === 'string') {
+      // Frozen snapshot of the tab whose native save failed: do not touch the
+      // live editor or the (possibly switched) active tab's state.
+      content = req.content;
+    } else {
+      if (!editor) return;
+      tab.content = editor.getValue();
+      content = tab.content;
+      persistState();
+    }
+
+    try {
+      triggerTextDownload(tab.name, normalizeLineEndingsForSave(content), 'text/plain');
+    } catch (err) {
+      logError('Save', 'Download could not be started for ' + tab.name + ': ' + (err.message || err), '');
+      showToast('Could not start download for ' + tab.name + '; document is still unsaved');
+      return;
+    }
+
+    showToast('Download started: ' + tab.name + ' (' + lineEnding + ') - confirm it in your browser downloads');
+  }
+
+  // Phase 1 / P17: honest open policy — bounded size, verified decodes,
+  // byte-order-mark fidelity and explicit warnings instead of silent
+  // replacement. The default read is UTF-8 (the save path is UTF-8), but a
+  // decode that actually loses bytes must tell the user so.
+  const MAX_OPEN_BYTES = 2 * 1024 * 1024;
+
+  function decodeFileBuffer(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const warnings = [];
+    const infos = [];
+    let text = '';
+
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      // G1 hold follow-up: validate the UTF-16 body like the UTF-8 bodies —
+      // malformed code units must produce an explicit data-loss warning
+      // instead of a silent U+FFFD replacement.
+      const body = bytes.subarray(2);
+      try {
+        text = new TextDecoder('utf-16le', { fatal: true }).decode(body);
+      } catch (e) {
+        text = new TextDecoder('utf-16le').decode(body);
+        warnings.push('File contained bytes that are not valid UTF-16LE; they are shown as U+FFFD and re-saving will not reproduce the original bytes.');
+      }
+      infos.push('File decoded as UTF-16LE (byte-order mark detected); saved files are UTF-8.');
+    } else if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+      const body = bytes.subarray(2);
+      try {
+        text = new TextDecoder('utf-16be', { fatal: true }).decode(body);
+      } catch (e) {
+        text = new TextDecoder('utf-16be').decode(body);
+        warnings.push('File contained bytes that are not valid UTF-16BE; they are shown as U+FFFD and re-saving will not reproduce the original bytes.');
+      }
+      infos.push('File decoded as UTF-16BE (byte-order mark detected); saved files are UTF-8.');
+    } else if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+      // Keep the BOM as part of the document so saves reproduce the original
+      // byte prefix instead of silently dropping it on read. The body must be
+      // validated too: invalid UTF-8 after a BOM is still a lossy decode and
+      // must produce the same data-loss warning as any other payload.
+      const body = bytes.subarray(3);
+      try {
+        text = '\uFEFF' + new TextDecoder('utf-8', { fatal: true }).decode(body);
+      } catch (e) {
+        text = '\uFEFF' + new TextDecoder('utf-8').decode(body);
+        warnings.push('File contained bytes that are not valid UTF-8; they are shown as U+FFFD and re-saving will not reproduce the original bytes.');
+      }
+      infos.push('UTF-8 byte-order mark detected; it is preserved in the document and in saves.');
+    } else {
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch (e) {
+        text = new TextDecoder('utf-8').decode(bytes);
+        warnings.push('File contained bytes that are not valid UTF-8; they are shown as U+FFFD and re-saving will not reproduce the original bytes.');
+      }
+    }
+
+    // Binary heuristic: control characters (tab/newline excepted) dominating
+    // the content, or a high density of decode placeholders, means "binary";
+    // the user must know editing it as text is lossy. Sparse placeholders (a
+    // few undecodable bytes in a text file) stay a decode warning, not a
+    // binary classification.
+    let control = 0;
+    let placeholders = 0;
+    let counted = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 9 || c === 10 || c === 13 || c === 0xFEFF) continue;
+      counted++;
+      if (c < 32 || c === 0x7F) control++;
+      if (c === 0xFFFD) placeholders++;
+    }
+    if (counted > 0 && (control / counted > 0.10 || placeholders / counted > 0.30)) {
+      warnings.push('File appears to be binary (control/undecodable characters dominate); editing it as text may corrupt it.');
+    }
+
+    return { text: text, warnings: warnings, infos: infos };
+  }
+
+  // Phase 1 / G1: one open pipeline for every open path (file input, drag/drop
+  // and the native showOpenFilePicker path) — the P17 size guard and verified
+  // decode cannot be bypassed by choosing another way to open a file.
+  async function openFileWithPolicy(file, attachHandle) {
+    if (file.size > MAX_OPEN_BYTES) {
+      logError('Open', 'File not opened: ' + file.name + ' is ' + file.size + ' bytes, over the ' + MAX_OPEN_BYTES + '-byte open limit. Split the file externally before opening it here.', '');
+      showToast('Not opening ' + file.name + ': larger than the 2 MB open limit.');
+      return null;
+    }
+    const buffer = await file.arrayBuffer();
+    const decoded = decodeFileBuffer(buffer);
+    const before = tabs.length;
+    createNewTab(file.name, decoded.text, detectMode(file.name));
+    // createNewTab toasts "Created …"; show the policy notice last so the
+    // most important message stays visible.
+    decoded.infos.forEach(function(msg) {
+      logError('Open', msg, file.name);
+      showToast(msg);
+    });
+    decoded.warnings.forEach(function(msg) {
+      logError('Open', msg, file.name);
+      showToast(msg);
+    });
+    const created = tabs[before];
+    if (created && attachHandle) fileHandles.set(created.id, attachHandle);
+    return created;
   }
 
   function handleFiles(fileList) {
     Array.from(fileList).forEach(function(file) {
-      const reader = new FileReader();
-      reader.onload = function(e) {
-        createNewTab(file.name, e.target.result);
-      };
-      reader.readAsText(file);
+      openFileWithPolicy(file, null).catch(function(err) {
+        logError('Open', 'Failed to open ' + file.name + ': ' + ((err && err.message) || err), '');
+        showToast('Could not open file: ' + ((err && err.message) || err));
+      });
     });
   }
 
@@ -3623,64 +4348,87 @@ function calculateChecksum(payload) {
     for (const handle of handles) {
       try {
         const file = await handle.getFile();
-        const text = await file.text();
-        const before = tabs.length;
-        createNewTab(file.name, text, detectMode(file.name));
-        const created = tabs[before];
-        if (created) fileHandles.set(created.id, handle);
+        // Phase 1 / G1: the native path shares the P17 verified decode and
+        // size guard — file.text() would silently strip the BOM and replace
+        // invalid UTF-8 with U+FFFD with no warning, bypassing the policy.
+        await openFileWithPolicy(file, handle);
       } catch (err) {
         showToast('Could not open file: ' + (err.message || err));
       }
     }
   }
 
+  // Phase 1 / P02: recompute UI from the *active* tab after an async save
+  function refreshWorkspaceUI() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    updateSaveIndicator(tab.dirty);
+    renderTabs();
+    renderSidebarFiles();
+    document.title = (tab.dirty ? '• ' : '') + tab.name + ' - Notepad++ Studio';
+  }
+
+  // Phase 1 / P02: complete a native write against the original tab, comparing
+  // live text to the written snapshot so edits made during I/O keep dirty=true
+  function completeNativeSave(tab, writtenText) {
+    tab.savedContent = writtenText;
+    const currentText = (tab.id === activeTabId && editor) ? editor.getValue() : (tab.content || '');
+    tab.dirty = currentText !== writtenText;
+    persistState();
+    refreshWorkspaceUI();
+  }
+
   async function saveFileNativeOrFallback(forceSaveAs) {
     const tab = getActiveTab();
     if (!tab || !editor) return;
+    // P02: immutable snapshot before entering async I/O; resolves against this tab
+    const contentSnapshot = editor.getValue();
 
     if (!forceSaveAs && fileHandles.has(tab.id)) {
       const handle = fileHandles.get(tab.id);
       try {
-        const content = editor.getValue();
+        const payload = normalizeLineEndingsForSave(contentSnapshot);
         const writable = await handle.createWritable();
-        await writable.write(content);
+        await writable.write(payload);
         await writable.close();
-        tab.savedContent = content;
-        tab.dirty = false;
-        updateSaveIndicator(false);
-        renderTabs();
-        renderSidebarFiles();
-        persistState();
-        document.title = tab.name + ' - Notepad++ Studio';
+        completeNativeSave(tab, contentSnapshot);
         showToast('Saved directly to disk: ' + handle.name);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
+        logError('Save', 'Native disk write failed for ' + tab.name + ': ' + (err.message || err), '');
         showToast('Disk write failed, falling back to download');
-        saveActiveFile();
+        // R03: download the requested save's snapshot, not the active tab
+        saveActiveFile({ tab: tab, content: contentSnapshot });
       }
       return;
     }
 
     if (forceSaveAs && ('showSaveFilePicker' in window)) {
+      let handle;
       try {
-        const handle = await window.showSaveFilePicker({ suggestedName: tab.name });
-        const content = editor.getValue();
+        handle = await window.showSaveFilePicker({ suggestedName: tab.name });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showToast('Save As could not start, falling back to download');
+        // R03: download the requested save's snapshot, not the active tab
+        saveActiveFile({ tab: tab, content: contentSnapshot });
+        return;
+      }
+      try {
+        const payload = normalizeLineEndingsForSave(contentSnapshot);
         const writable = await handle.createWritable();
-        await writable.write(content);
+        await writable.write(payload);
         await writable.close();
         fileHandles.set(tab.id, handle);
         renameTab(tab.id, handle.name);
-        tab.savedContent = content;
-        tab.dirty = false;
-        updateSaveIndicator(false);
-        renderTabs();
-        renderSidebarFiles();
-        persistState();
+        completeNativeSave(tab, contentSnapshot);
         showToast('Saved directly to disk: ' + handle.name);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
+        logError('Save', 'Native Save As failed for ' + tab.name + ': ' + (err.message || err), '');
         showToast('Save As failed, falling back to download');
-        saveActiveFile();
+        // R03: download the requested save's snapshot, not the active tab
+        saveActiveFile({ tab: tab, content: contentSnapshot });
       }
       return;
     }
@@ -3765,6 +4513,7 @@ function calculateChecksum(payload) {
     { title: 'Open File', category: 'File', shortcut: 'Ctrl+O', action: function() { openFileNativeOrFallback(); } },
     { title: 'Save File', category: 'File', shortcut: 'Ctrl+S', action: function() { saveFileNativeOrFallback(false); } },
     { title: 'Save File As...', category: 'File', shortcut: 'Ctrl+Shift+S', action: function() { saveFileNativeOrFallback(true); } },
+    { title: 'Download Workspace Backup', category: 'File', action: function() { downloadWorkspaceBackup(); } },
     { title: 'Toggle Split View', category: 'View', action: function() { document.getElementById('btnToggleSplit').click(); } },
     { title: 'Compare Diff', category: 'View', action: function() { toggleCompareDiff(); } },
     { title: 'Export Unified Diff (.diff)', category: 'View', action: function() { exportDiffFile(); } },
